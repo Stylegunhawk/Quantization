@@ -1,0 +1,193 @@
+# SCRIPT 4 — Voice Isolation A/B probe.  NOT training data.
+# Runs ~5 minutes of speech at the pace measured on script 1 (150 wpm).
+#
+# RECORD IT TWICE, same sitting, same room, same mic, same distance:
+#     take A — Control Centre > Mic Mode > STANDARD      (isolation OFF)
+#     take B — Control Centre > Mic Mode > VOICE ISOLATION (isolation ON)
+# Identical words in both, so processing is the only variable. That is the whole
+# point: every previous isolation measurement compared different content, and a
+# content-matched pair is what makes the numbers arguable.
+#
+# WHERE THE FILES GO -- READ THIS
+#   Put them in recordings/isolation_test/, NOT recordings/raw/.
+#   build_dataset.py globs recordings/raw/* and pairs each take with
+#   scripts/<same stem>.txt, so a file named script_4_isolation.m4a dropped into
+#   raw/ WOULD be cut into training clips automatically. Isolated audio must
+#   never enter the training set, and mixing isolated and un-isolated takes is
+#   worse than either alone -- the model learns whatever is constant across
+#   clips, and processing would be it.
+#   Analyse it separately:
+#     RECORDINGS_DIR=../recordings/isolation_test ../../.venv/bin/python build_dataset.py
+#
+# WHAT THIS SCRIPT IS BUILT TO STRESS
+#   Voice Isolation substitutes exact digital zero for the room floor and fades
+#   to it over ~70ms. So the passages below are loaded with the things that live
+#   closest to that decision boundary -- the lowest-energy parts of speech:
+#     * final voiced stops  /d/ /b/ /g/   -- quietest releases in English
+#     * final unvoiced stops /t/ /k/ /p/
+#     * final unvoiced fricatives /s/ /f/ /th/ /sh/ -- broadband and faint
+#     * sentence-final trail-offs, where you naturally drop volume
+#     * sustained open vowels -- the sub-300Hz chest resonance that carries
+#       your identity, and the band a 300Hz high-pass cost 45pp of
+#     * real breaths and short pauses
+#     * one- and two-word utterances, where a gate has the least context
+#   If isolation is harmless, these are where it proves it. If it is not, these
+#   are where the damage will be audible rather than merely measurable.
+#
+# HOW TO READ IT
+#   Voice Memos, one continuous file per take, ~1s between passages.
+#   Do NOT read the quiet passages loudly to help the mic. Read them as marked.
+#   Fumbled a line? Pause two seconds and redo that passage from its start.
+#   Breathe where it says to breathe. The breaths are data.
+
+# --- 1-8: final voiced stops. The /d/ that went missing twice already.
+1. I was tired.
+
+2. The road was wide and the field beyond it looked good.
+
+3. He said he would, and then he did.
+
+4. I need a bed, a lamp, and a door that closes.
+
+5. Add the bread, then fold.
+
+6. That was the sound. Not a word, a sound.
+
+7. The crowd stood.
+
+8. I understood the second half, but not the first.
+
+# --- 9-16: final unvoiced stops. Releases near 40ms, right at the gate edge.
+9. Put it back.
+
+10. The cat sat on the mat and would not move an inch.
+
+11. I forgot.
+
+12. Take the top off, then wait.
+
+13. It stopped.
+
+14. She kept the receipt in a jacket pocket.
+
+15. That is the point.
+
+16. I looked, and it was not what I expected.
+
+# --- 17-24: final unvoiced fricatives. Faint, broadband, no pitch to hold on to.
+17. It was worth the risk.
+
+18. The glass was almost full, and nobody noticed the difference.
+
+19. Enough.
+
+20. I heard a rush of breath, and then nothing much.
+
+21. Both paths.
+
+22. He laughed, and the room went soft.
+
+23. That is the truth, more or less.
+
+24. The month finished with a cough and a bit of frost.
+
+# --- 25-31: trail-offs. Drop your volume the way you actually would.
+25. Anyway, it does not matter now.
+
+26. I think that is everything, more or less, probably.
+
+27. So, yes.
+
+28. It was fine, I suppose, in the end.
+
+29. Which is roughly where I left it.
+
+30. Never mind.
+
+31. And that was that, really.
+
+# --- 32-37: sustained open vowels. The sub-300Hz band isolation strips.
+32. Oh, I know.
+
+33. All along the wall the old lamps glowed, warm and slow.
+
+34. No, no, no.
+
+35. The long road home was calm, and I drove it all alone.
+
+36. Whoa. Hold on.
+
+37. Somewhere below the hall, a low hum, always on.
+
+# --- 38-42: breathe where marked. The pauses are the measurement.
+38. Take a breath here. Then say this line. Then breathe again before the next one.
+
+39. I had been running, so give me a second, and let me start over properly.
+
+40. Right. Okay. So. Here is the thing.
+
+41. Breathe in, hold it, and let it out slowly before you read this sentence.
+
+42. That is better. Much better.
+
+# --- 43-48: one- and two-word utterances, and one quiet whole passage.
+43. Yes.
+
+44. Exactly.
+
+45. Not quite.
+
+46. Wait.
+
+47. Hm. Maybe.
+
+48. Read this one softly, almost under your breath, as if someone else in the room is asleep and you do not want to wake them up.
+
+# --- 49-53: long sentences ending on a faint consonant. Length matters because
+#     a gate that behaves well on a short line can still misjudge the tail of a
+#     long one, where you have less breath left and drop further in volume.
+49. I have been recording these scripts for a few weeks now, mostly late in the evening, and by the end of a session my voice sits noticeably lower and quieter than it did at the start.
+
+50. If you listen to the last second of any of these lines carefully, you will hear that the final consonant is much quieter than everything in front of it, which is exactly the problem we keep running into.
+
+51. There is a bus that goes past the window every so often, and until this week I had genuinely never noticed it on any of the recordings, because it sits underneath my voice rather than on top of it.
+
+52. The model does not know what a room is, so whatever is constant across every clip becomes part of what it thinks my voice is, including the things I would rather it ignored.
+
+53. If the two takes sound the same to me but measure differently, that tells me something about the measurement, and if they measure the same but sound different, that tells me something more useful still.
+
+# --- 54-61: ordinary connected speech. Gives the aligner easy material and
+#     catches whether isolation changes anything in the comfortable middle,
+#     away from the boundary cases above.
+54. The kitchen window faces east, so the light comes in early and I am usually awake before I want to be.
+
+55. I made coffee, sat down, and then spent about forty minutes reading things that had nothing to do with what I meant to do.
+
+56. On Tuesday it rained hard enough that the street outside turned into a shallow river for about an hour.
+
+57. My neighbour has a dog that barks at the postman with real commitment, every single day, without ever learning anything from it.
+
+58. I walked to the shop for bread and came back with bread, milk, and three things I did not need.
+
+59. The heating makes a noise when it starts up that sounds a bit like someone moving furniture upstairs.
+
+60. I like the hour just after it gets dark, when the street is quiet and everything sounds closer than it is.
+
+61. Somebody down the road is learning the trumpet, and I have decided to find it charming rather than annoying.
+
+# --- 62-67: quiet delivery throughout. Closest to the gate's threshold.
+#     Read all six of these softly. Do not lift your voice for the microphone.
+62. Say this one quietly, at about the volume you would use if you were talking to someone sitting right next to you.
+
+63. Keep it soft. The point of this passage is that it sits close to the level the microphone has to decide about.
+
+64. I am not whispering, but I am not projecting either, and this is roughly how I talk for most of the day.
+
+65. If any of these six passages comes back with the ends of words missing, that is the answer to the whole question.
+
+66. Softly again, and let the last few words fade the way they naturally want to.
+
+67. That is the last of the quiet ones.
+
+# --- 68: final passage. Read it at your normal volume.
+68. That is the end of the script. If you are recording the second take now, stop here, switch the microphone mode in Control Centre, and read the whole thing again from passage one.
