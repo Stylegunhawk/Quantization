@@ -11,18 +11,31 @@ pinned to that commit.** `reference/upstream_sft_12hz.py` is a byte-identical
 copy; the notebook's simulator asserts they match, so an upstream push cannot
 silently invalidate a citation here.
 
-Status as of **2026-09-03**: **a verified off-by-one in upstream's label
-alignment invalidates all three runs so far** — see §3(i). The 16-epoch run
-completed cleanly (335 updates, loss 12.30 → 2.32, `bad_grads: 0`, all four
-checkpoints verified as trained, host RSS flat at 8.57GB across all four saves)
-and still produced unusable audio: 1 of 10 generations emitted `codec_eos`. The
-cause is that upstream trains a shifted objective, which is learnable and wrong.
-Patch (i) fixes both call sites; applied and statically verified, **not yet
-validated by a run.**
+Status as of **2026-09-08**: **patch (i) is validated. The objective fix
+works.** A control run — same 167 clips / 20.0 min as before, so the objective
+was the only changed variable — took `codec_eos` emission from **1 of 10 to 8 of
+9** on fp32. Two independent reads agree:
+
+| | old objective | patch (i) |
+|---|---|---|
+| generations emitting `codec_eos` | 1 / 10 | **8 / 9** |
+| initial loss vs random (10.3175, §6) | 12.30 = **+1.98 nats, worse than random** | 3.4708 = **−6.85 nats** |
+| final loss | 2.32 | 1.2020 (335 updates) |
+
+Starting *above* random is the signature of a shifted objective; starting well
+below it means the frozen base already matches the labels at update 0. Health
+was clean throughout: `bad_grads: 0` across 144 log lines, host RSS flat at
+7.92 GB, peak GPU 9.0 GB, 4/4 checkpoints verified trained.
+
+**Two defects remain, and neither is the method.** (1) The training clips carry a
+trailing room-tone tail, which the model learned — see §5. (2) The timbre metric
+was reading its reference at the wrong sample rate and is now known to be
+saturated — see §8. Full write-up: `RUNS.md`.
 
 Two evaluation defects were also fixed: the default test sentence was *verbatim*
 the first line of `ref.wav`'s own transcript, and the zero-shot baseline needs
-`ref_text` (55.1% is the ICL number; x-vector is 39.1%) — a matched
+`ref_text` (ICL is the published mode; x-vector is the weaker one — the
+percentages once quoted here were invalid, see §8) — a matched
 `ref_icl.wav`/`ref_icl.txt` pair now lives in the HF dataset.
 
 ---
@@ -40,11 +53,30 @@ re-run. (A separate `_PATCH.ipynb` was used for this and then deleted: a
 hot-swap file that lags the notebook it patches is worse than no file.)
 
 Order: GPU check → install/clone → patch → base download → dataset pull →
-tokenise → verify → train → generate → listen → push.
+tokenise → verify → train → generate → listen (7c) → held-out greedy (7d) →
+held-out sampled (7d-b) → WER → curve → push.
 
-Set `DATASET_REPO` and `SPEAKER` in cell 1. **`DATASET_REPO` is a placeholder on
-purpose — this repo is public and the dataset repo id is not.** Cell 1 asserts
-you changed it.
+**7d-b is not optional.** 7d's `run()` hardcodes `--greedy`, and greedy is the
+room-tone absorbing loop (§5), so 7d alone scores the generalisation test only
+on the path that fails: it reported 2/4 checkpoints terminating where the sampled
+pass reported 4/4.
+
+**A recycled Colab VM has already cost this experiment one complete run** — 29
+minutes of training plus every generated sample, because the upload was the last
+cell. Patch (j) pushes the 91 MiB adapter per epoch, so recovery is a download
+rather than a retrain.
+
+Set `DATASET_REPO`, `ADAPTER_REPO`, `SPEAKER` and `ARM` in cell 1. **The repo ids
+are placeholders on purpose — this repo is public and they are not.** Cell 1
+asserts you changed both. `ARM` (`"untrimmed"` / `"trimmed"`) namespaces the
+adapter and sample uploads for the trim A/B; without it the second arm's
+`checkpoint-epoch-3` silently overwrites the first arm's.
+
+Cell **1a** asks for the HF token once and every later step reuses it, via
+`HF_TOKEN` so the `sft_12hz.py` subprocess inherits it. **It must be a WRITE
+token, and 1a checks that** — see (j) below for why checking it there rather than
+at epoch 3 matters. Re-run 1a with a fresh token if a push 403s; nothing caches
+the old one.
 
 ---
 
@@ -199,6 +231,46 @@ Any "greedy" result obtained without setting both flags rules nothing out.
 not the bf16 model we read. Do not use one as a threshold for the other.
 
 ---
+
+### Fine-tuning COSTS you zero-shot ICL — the model types are mutually exclusive
+
+This is the most consequential fact in this document and it is not in upstream's
+README. `tts_model_type` is a single value in `config.json`, and the generation
+methods are hard-gated on it:
+
+| method | requires | source |
+|---|---|---|
+| `generate_voice_clone` (ICL / x-vector) | `tts_model_type == "base"` | `qwen3_tts_model.py:548` |
+| `generate_custom_voice` (named speaker) | `tts_model_type == "custom_voice"` | `qwen3_tts_model.py:788` |
+
+A checkpoint cannot be both. Our patch flips the saved config to
+`custom_voice` so the trained speaker is addressable — which means the
+fine-tuned checkpoint **cannot do ICL at all**.
+
+It is worse than a missing method. `modeling_qwen3_tts.py:1822`:
+
+    if config.tts_model_type == "base":
+        self.speaker_encoder = Qwen3TTSSpeakerEncoder(...)
+    else:
+        self.speaker_encoder = None
+
+So a `custom_voice` checkpoint has **no speaker encoder at all** — it cannot
+embed a reference take even in principle.
+
+**Why this matters more than it looks.** Zero-shot ICL scores 93.6% on the
+corrected timbre metric (§6), which is the median of real recordings of the
+speaker. Fine-tuning trades away the thing that already works, and the metric
+has no headroom left to prove it gained anything in exchange. The honest case
+for fine-tuning is therefore **deployment, not timbre**: a named speaker with no
+reference audio at inference, instruct/style control, and no ICL prompt
+overhead. If none of those matter for a use case, use ICL.
+
+**The consequence for evaluation**: load the BASE and register the adapter at
+runtime rather than loading a merged `custom_voice` checkpoint. A base load is a
+strict superset — it has the speaker encoder — so flipping `tts_model_type` in
+memory serves both the fine-tune and the ICL baseline from one 2.34 GiB load.
+`notebooks/qwen3tts_infer_colab.ipynb` does this; `supported_speakers` is a
+plain attribute (`:1830`) re-read per call, so the runtime override takes.
 
 ## 3. The patches
 
@@ -386,6 +458,57 @@ decision and every gate stand.
 
 ---
 
+### (j) Push the bare adapter, not just the merged checkpoint
+
+**The token has to be a WRITE token, and the check belongs at the top of the
+notebook.** The push is deliberately wrapped so a network blip cannot kill a long
+run — which means a read-only token yields four `adapter push FAILED` lines
+buried in `train.log` and no adapters on the Hub. The original notebook asked for
+a *read* token at step 4 and a write token only at step 8, so patch (j) inherited
+the read one and could never have uploaded. Cell 1a now asks once, and asserts
+the token's role is not `read`.
+
+**Status: patch (j) has never run.** It was written after the VM recycle that
+motivated it, so no adapter has yet been produced and the size below is
+*arithmetic, not an observed file*. The first real run will confirm whether PEFT
+serialises fp32 as assumed.
+
+Patch (g) saves a *merged* checkpoint, which is 4.1 GB. The adapter alone is
+23,789,568 params × 4 bytes = 95,158,272 B = **91 MiB** (95.16 MB decimal). When the Colab VM was recycled
+mid-session, four merged checkpoints and 19 samples died with it and the run was
+unrecoverable; 364 MiB of adapters on the Hub would have made it a download.
+
+Order is **save → merge → unmerge → atomic rename → upload**, and
+save-before-merge is *defensive sequencing, not a correctness requirement.*
+`merge_adapter()` folds `B@A` into `base_layer.weight` and leaves `lora_A` /
+`lora_B` untouched, and `save_pretrained` serialises only the `lora_` params, so
+saving after the merge would produce a byte-identical adapter. **Verified
+empirically on peft 0.20.0** (throwaway venv, Kokoro's interpreter untouched):
+`lora_A`/`lora_B` identical after `merge_adapter()`, `base_layer.weight` changed
+(max delta 0.234, so the merge is real), `save_pretrained` emits *only*
+`lora_A.weight`/`lora_B.weight`, pre- and post-merge adapter files
+byte-identical, and `unmerge_adapter()` restores the base to 1.49e-08. It also
+follows from patch (g) itself: `unmerge_adapter()` restores the base by *subtracting* `B@A`,
+which is only possible if the LoRA weights survived the merge intact — and
+GATE 6 confirms unmerge works. Saving first simply means no future change to the
+merge path can affect what gets serialised. **Do not "fix" this order on the
+belief that a post-merge save yields a corrupt adapter — it does not.** The push
+is wrapped in `try/except` so a network failure cannot kill a run 300 updates
+deep.
+
+**The trap that nearly shipped with it.** `LoraConfig` targets only
+`q/k/v/o` + `gate/up/down`, so **`codec_embedding` is not a LoRA target** — the
+speaker row 3000 is written straight into the *frozen base weight* at
+`sft_12hz.py:205`. So base + adapter alone rebuilds a model whose row 3000 is
+still at base values (norm **0.0151** vs **9.9163** trained), and
+`generate_custom_voice` then emits garbage *while every gate passes*. Patch (j)
+also writes a 4 KB `speaker_embedding.safetensors` beside the adapter, with an
+assert for it. **If a rebuilt checkpoint ever sounds like a stranger, check that
+file first.** `analysis/rebuild_checkpoint.py` reassembles base + adapter + that
+row into a directory `gen.py` loads unchanged.
+
+---
+
 ## 4. Verification gates
 
 Placed inline at the point each artifact is produced, so they can't be skipped.
@@ -460,6 +583,48 @@ emitted 982 frames against a 1024-token cap, so an exact test calls a runaway
 
 ---
 
+### Why greedy runs away and sampled does not — trailing room tone
+
+Symptom: with the objective fixed, fp32 greedy durations were 4.96 / 9.68 /
+11.84 / 20.40 s while fp32 sampled clustered at 5.44–6.40 s. The user listened to
+all nine files: **the speech is correct in every fp32 file** and every duration
+overrun is a *trailing room-tone tail*, not degraded speech.
+
+Cause is the dataset, not the decoder. Measured on the 167 clips that trained:
+
+    leading room tone    median 0.220s   p90 0.448s   max 0.560s
+    TRAILING room tone   median 0.780s   p90 1.624s   max 2.620s
+      >0.6s: 108/167     >1.0s: 60/167
+      = 11.9% of clip duration, 138s of 1198s
+    noise floor rms 0.005 | speech rms 0.037 | SNR median ~16.8 dB
+
+Every clip teaches **speech → ~0.8 s of room tone → eos**. Room-tone frames are
+near-identical and low-entropy, so the argmax continuation after room tone is
+*another* room-tone frame: greedy enters an absorbing loop that only
+`max_new_tokens` ends. Sampling escapes it stochastically and reaches eos. The
+base model never does this because its training had no such tails.
+
+Quantified against a same-session baseline on identical text: `ft_base_zs_icl`
+and `ft_base_zs_xvec` terminate at 5.76 s and 5.92 s (mean **5.84 s**); the
+fine-tune's sampled runs mean **8.04 s**. That **+2.2 s** is the tail. The model
+did not learn to speak slowly — it learned to hold the room.
+
+*Caveat on that delta specifically:* it is **single-run, read from `gen.py`'s own
+stop reporting, and no longer independently checkable** — the wavs died with the
+recycled VM. It is the cleanest evidence we have for the room-hold, but it is a
+log, not a dataset. The clip measurements above it are independent and stand.
+
+`build_dataset.py`'s `PAD` is 0.12 s and the trailing median is 6.5× that, so
+this is ASR word-end overshoot plus the inter-passage gap, **not** the pad: the
+fix is a VAD/energy trim, not a smaller `PAD`. Keep a fixed ~150 ms pad rather
+than cutting to zero — a hard cut at speech offset teaches abrupt termination,
+trading a too-late-eos defect for a too-early one. **Do not generalise the trim
+to interior silence:** the recording scripts document Voice Isolation punching
+digital-zero holes *inside* sentences (44 interior gaps, median 223 ms) and
+erasing the breaths and plosive stops the model learns pause structure from.
+
+---
+
 ## 6. Measured numbers
 
 Colab T4 (15360 MiB, sm_75), torch 2.11.0+cu128, peft 0.20.0, 167 clips /
@@ -477,11 +642,31 @@ Colab T4 (15360 MiB, sm_75), torch 2.11.0+cu128, peft 0.20.0, 167 clips /
 | host `state_dict` | 3.37 GiB fp32 (1.69 GiB bf16) |
 | checkpoint on disk | 4.1 GB |
 | save duration | 2m44s before (g2b) |
-| loss | 11.33 → 2.78 over 167 updates, still falling |
+| loss (patch (i)) | **3.4708 → 1.2020** over 335 updates, still falling |
+| loss (old objective) | 12.30 → 2.32 — *above* random at the start |
 
-Loss context: random over a 2048 codec vocab is ln(2048) = 7.62. **4.54 is
-perplexity ~94 — a model that has learned something and cannot synthesise
-speech.** 2.78 is ~16. Judge checkpoints against this, not against zero.
+**Loss context — and the obvious reference value is the wrong one.** The logged
+number is not a single cross-entropy. `sft_12hz.py:113` is
+
+    loss = outputs.loss + 0.3 * sub_talker_loss
+
+a weighted sum of the talker's CE over vocab **3072**
+(`configuration_qwen3_tts.py:373`) and the code predictor's CE over vocab
+**2048** (`:189`). So uniform guessing on the logged scale is
+
+    ln(3072) + 0.3 * ln(2048) = 8.0301 + 2.2874 = **10.3175**
+
+not `ln(2048) = 7.62`. Using 7.62 understates the reference by 2.7 nats and can
+make a *worse-than-random* run look like it is learning — which is exactly what
+happened: the old objective's 12.30 is **+1.98 nats above random**, and reading
+it against 7.62 hid that. Judge checkpoints against 10.3175. Patch (i) starts at
+3.4708 (−6.85) and ends at 1.2020 (−9.12).
+
+**Loss is NOT comparable between the two trim arms.** Trimmed clips have fewer
+codec frames, so the per-step denominators differ — a loss curve plotted across
+arms will mislead, and it is the obvious thing to plot. `codec_eos` rate, WER and
+duration against a same-session base baseline *are* comparable. Loss stays valid
+*within* one arm, judged against 10.3175.
 
 ---
 
@@ -502,7 +687,12 @@ The most useful section. Most of these looked right at the time.
   `_assert_async_cuda_kernel`. Cause was right (fp16), mechanism wrong.
 - **Predicted fp32 would fix the runaway** and generation would stop at 5–6 s.
   It didn't — all three surviving runs hit `max_new_tokens`. Precision and
-  stopping are independent problems.
+  stopping are independent problems. *Resolved 2026-09-08: the prediction was
+  right about fp32 and right about 5–6 s, but for two reasons that had to be
+  fixed in sequence. Patch (i) got 7 of 8 GPU fp32 runs to emit `codec_eos`, and
+  fp32 sampled now lands at 5.44–6.40 s. The overruns that survived were never
+  precision at all — they are the room-tone tail (§5). Three variables looked
+  like one.*
 - **Told the user to watch `fp16_scale` as a health metric.** It could only fall
   or stay flat in a 336-update run; it would have looked alarming and been
   correct simultaneously.
@@ -550,11 +740,77 @@ The most useful section. Most of these looked right at the time.
 
 ## 8. Open
 
-- Does 336 updates recover the stop token? EOS is ~1% of the gradient signal.
-- Does timbre score peak before epoch 15? Score `_fp32_greedy` files — greedy is
-  deterministic, so differences across epochs are weights, not sampling luck.
-  The bar is **55.1%** (zero-shot); the 1.7-minute full fine-tune scored 9.5%.
-- Whether 20 minutes is enough. Target was 30–45.
+**Answered 2026-09-08:**
+
+- ~~Does 336 updates recover the stop token?~~ **Yes** — **7 of 8** GPU fp32
+  generations emitted `codec_eos` (4 checkpoints × {greedy, sampled}), against
+  1 of 10 under the old objective. EOS being ~1% of the gradient signal was not
+  the obstacle; the shifted objective was. 7b's CPU run also stopped on
+  `codec_eos` (4.96 s), which is cited separately rather than pooled: it
+  replicates an already-counted configuration (epoch 15, sampled) differing only
+  in device, so it adds no independent observation — what it *does* prove is that
+  fp32 terminates on CPU too, closing the fp16 chain end to end.
+- ~~Predicted fp32 would stop generation at 5–6 s and it didn't~~ (§7). It does
+  now: fp32 sampled lands at 5.44–6.40 s on the default sentence. The residual
+  overruns were never precision — they are the room-tone tail (§5).
+
+**Still open:**
+
+- Does timbre score peak before epoch 15? **Do not build that curve from
+  `_fp32_greedy` alone.** Determinism is not stability: greedy is the room-tone
+  absorbing loop (§5) and its durations were 4.96 / 9.68 / 11.84 / 20.40 s,
+  so the curve would carry a hole where a checkpoint ran to the cap and read
+  decode noise as a quality trend. Score the sampled set as a cross-check and
+  report duration beside each score. On tail length alone, epoch 11 is the best
+  checkpoint on four independent reads (shortest greedy on both sentences,
+  shortest sampled held-out, and the user's subjective pick).
+  **Do not use 55.1% as the bar — it was an artifact.** `timbre_score.py` fed
+  its 48 kHz reference to a 24 kHz-only encoder, so every historical percentage
+  (55.1%, 39.1%, 12.7%, 9.5%) was computed against a half-speed reference.
+  Corrected, zero-shot ICL is **93.6%** and sits at the median of real
+  recordings of the speaker, so the metric cannot rank fine-tunes at all. Use
+  WER and duration-vs-base-baseline as the quantitative metrics; read timbre
+  only as a gross-failure check. `LEGACY_RATE=1` reproduces the old numbers.
+- Whether 20 minutes is enough. Target was 30–45. **Reframed:** the tail defect
+  (§5) is a proven, cheaper lever than more audio and is orthogonal to it, so
+  trim first and keep volume as its own variable. And note the metric cannot
+  currently adjudicate a timbre gain either way (§8, below).
+- The tail trim. **Parameters live in `TRIMMING.md` — do not duplicate them
+  here; this section has already documented two designs that were then found
+  broken.** Status: written, self-tested, wired into `build_dataset.py`, and
+  **not yet used to build a dataset.** No training run has consumed a trimmed
+  clip.
+
+  **Four designs, four bugs, every one caught by the user's ear and none by a
+  statistic.** This is the calibration that matters more than the parameters:
+
+  | | approach | how it failed |
+  |---|---|---|
+  | v1 | floor from the *leading* 20 frames | a clip starting mid-speech had its floor set by speech; `s1_p005` cut 7.12 s → 0.60 s, still labelled with its full sentence. Aggregates looked fine. |
+  | v2 | 80 ms minimum run | cannot match a ~40 ms stop release; `s3_p054` "…as a sound." lost its final /d/. Also left `s1_p011` untrimmed — fluctuating rumble kept clearing the threshold. |
+  | v3 | floor from p10 of the whole clip | on a quiet, nearly gapless clip the p10 lands *inside* speech; `s1_p038` "…when I am tired." lost "-red". **Both guards passed it** (28% of duration, 3.3 w/s). |
+  | v4 | Silero VAD | 5 real-clip regression cases pass. Unverified on a built dataset. |
+
+  Two of the four produced clips **shorter than their labels while every
+  aggregate looked healthy** — the silent text→audio mismatch `build_dataset.py`
+  exists to prevent. Verify by ear or skip: `NO_TRIM=1` rebuilds the pre-trim
+  dataset, mirroring `timbre_score.py`'s `LEGACY_RATE=1`. Skipping costs *only*
+  the termination behaviour; nothing else in the pipeline reads the trim.
+
+  **Amplitude thresholding could never have worked, and that is why v1–v3 all
+  failed.** The trailing rumble sits at the *same broadband RMS* as this quiet
+  voice — 91–96% of its energy below 300 Hz against ~50% for speech — so
+  separation on a smoothed envelope is 1.1×. A 300 Hz high-pass reaches 7–15×
+  and is still disqualified: it lands 0.2–0.7 s early on every clip and swings
+  with the multiplier. Under-cutting was the failure the user kept reporting.
+
+  **Do not oversell what trimming fixes.** Not noise — the rumble sits in
+  inter-word gaps too (rumble/speech ratio over the 244 real clips barely moves,
+  0.374 → 0.393). Not timbre — the metric is saturated (§8). Judge a trimmed run
+  on WER and duration against a same-session base baseline. And the rumble
+  cannot be filtered out: it occupies the same 80–300 Hz band as this voice's
+  fundamental, so a 300 Hz high-pass costs 45pp of measured timbre and 150 Hz
+  costs 9.7pp.
 
 Not worth revisiting: the `codec_0 >= 2048` theory (§2), and fp16 for either
 training or inference on this hardware (§3c, §5).
