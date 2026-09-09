@@ -265,6 +265,17 @@ for fine-tuning is therefore **deployment, not timbre**: a named speaker with no
 reference audio at inference, instruct/style control, and no ICL prompt
 overhead. If none of those matter for a use case, use ICL.
 
+**Updated 2026-09-09 — one measured axis where the fine-tune beats base, claimed
+narrowly.** On the free-text probe (4 unseen sentences, epoch 15), base ICL ran
+away to the token cap on two of four — the two carrying digits and proper
+nouns — while the trimmed fine-tune terminated on 8 of 8 across both decode
+paths. **The supportable claim is that ICL is not an unconditional bar: it fails
+on digit and proper-noun text where the fine-tune does not.** It is *not* a
+general unseen-text result — the probes were pre-selected for exactly that
+failure mode, and base greedy is deterministic, so 2/4 vs 0/4 is an observation
+rather than an effect size. Timbre is unchanged and still unmeasurable at this
+metric's saturation. See `RUNS.md`.
+
 **The consequence for evaluation**: load the BASE and register the adapter at
 runtime rather than loading a merged `custom_voice` checkpoint. A base load is a
 strict superset — it has the speaker encoder — so flipping `tts_model_type` in
@@ -778,8 +789,12 @@ The most useful section. Most of these looked right at the time.
 - The tail trim. **Parameters live in `TRIMMING.md` — do not duplicate them
   here; this section has already documented two designs that were then found
   broken.** Status: written, self-tested, wired into `build_dataset.py`, and
-  **not yet used to build a dataset.** No training run has consumed a trimmed
-  clip.
+  **validated by a two-arm A/B on 2026-09-09 — it works.** Held-out sampled
+  termination spread tightened **1.44 s → 0.48 s** and overshoot against a
+  same-session base baseline fell **+0.96 s → +0.40 s**, with greedy `codec_eos`
+  2/4 → 3/4 and degraded-WER files 3 → 1, on clips verified as sample-level
+  prefixes of the untrimmed arm. Full numbers in `RUNS.md`. Confound to state
+  when quoting it: arm A is also 6.3% less audio.
 
   **Four designs, four bugs, every one caught by the user's ear and none by a
   statistic.** This is the calibration that matters more than the parameters:

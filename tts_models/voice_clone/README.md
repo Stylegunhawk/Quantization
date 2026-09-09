@@ -271,11 +271,12 @@ If missing, regenerate from `tts_models/`: `run_kokoro.py`, `run_piper.py`,
    (11.9% of all audio), which makes greedy decoding loop; see `FINETUNING.md`
    §5. `analysis/trim_tails.py` (Silero VAD) is wired into `build_dataset.py`
    and documented in **`TRIMMING.md`** — parameters live there, not here.
-   **Not yet used to build a dataset**, and three earlier designs were found
-   broken *by ear, not by any statistic* — two of them silently produced clips
-   shorter than their own labels. Verify by ear or skip with `NO_TRIM=1`;
-   skipping costs only the termination behaviour. Do not touch interior
-   silence.
+   **Validated 2026-09-09 by a two-arm A/B: it works.** Sampled termination
+   spread went 1.44 s → 0.48 s (3× tighter) and overshoot vs a same-session base
+   baseline +0.96 s → +0.40 s; degraded-WER files 3 → 1. Three *earlier* designs
+   were found broken *by ear, not by any statistic* — two silently produced clips
+   shorter than their own labels — so re-verify by ear if the parameters change.
+   `NO_TRIM=1` rebuilds the pre-trim dataset. Do not touch interior silence.
 1. Record `scripts/script_{1,2,3}_*.txt` — same room, mic and distance as
    `voice_ref3`. ~40 minutes total. **No longer clearly the binding
    constraint:** "data volume is the limit" was inferred from the 9.5% run,

@@ -156,8 +156,13 @@ def main() -> None:
     cfg = json.loads((Path(base) / "config.json").read_text())
     cfg["tts_model_type"] = "custom_voice"
     tc = cfg.get("talker_config", {})
-    tc["spk_id"] = {a.speaker: 3000}
-    tc["spk_is_dialect"] = {a.speaker: False}
+    # .lower() BOTH keys. Upstream registers the name verbatim but generation
+    # looks it up case-folded (modeling_qwen3_tts.py:2090, `speaker.lower() not
+    # in ...spk_id`), so a capitalised name yields a checkpoint that loads,
+    # prints its speaker, and raises NotImplementedError on every generate.
+    # Measured with SPEAKER=Sid; sft_12hz.py:136 has the same defect.
+    tc["spk_id"] = {a.speaker.lower(): 3000}
+    tc["spk_is_dialect"] = {a.speaker.lower(): False}
     cfg["talker_config"] = tc
     (out / "config.json").write_text(json.dumps(cfg, indent=2, ensure_ascii=False))
 

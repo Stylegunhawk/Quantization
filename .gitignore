@@ -34,5 +34,9 @@ tts_models/voice_clone/dataset/
 sample_for_tts.m4a
 stt_models/sample_for_tts.wav
 
-# Raw Colab session log from the fine-tuning runs — contains the speaker name.
+# Raw Colab session logs from the fine-tuning runs — they contain the speaker
+# name and the private HF repo ids. GLOB, not a literal: the original rule named
+# only colab_browser_output.txt, and colab_untrimmed_output.txt /
+# colab_trimmed_output.txt then slipped through untracked on a PUBLIC repo.
+colab_*output.txt
 colab_browser_output.txt

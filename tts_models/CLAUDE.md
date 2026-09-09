@@ -85,10 +85,13 @@ to the Homebrew interpreter), so `.venv/bin/python -m <module>` is fine and
   A/B probes belong in `recordings/isolation_test/`; reference takes in
   `voice_ref*/`.
 * Trailing non-speech is trimmed by `analysis/trim_tails.py` (Silero VAD) —
-  parameters in `voice_clone/TRIMMING.md`. **Not yet used to build a dataset**,
-  and three earlier designs were caught by ear after passing every aggregate
-  check, two of them producing clips shorter than their own labels. Verify by ear
-  or skip with `NO_TRIM=1`; skipping costs only termination behaviour.
+  parameters in `voice_clone/TRIMMING.md`. **Validated by a two-arm A/B on
+  2026-09-09: it works.** Sampled termination spread tightened 1.44 s → 0.48 s
+  and overshoot against a same-session base baseline fell +0.96 s → +0.40 s, on
+  identical clips (verified sample-level prefixes). Keep it on; `NO_TRIM=1`
+  rebuilds the pre-trim dataset. Note three *earlier* designs were caught by ear
+  after passing every aggregate check, two of them producing clips shorter than
+  their own labels — so re-verify by ear if the parameters ever change.
 * `voice_clone/reference/` holds two cloned third-party repos, kept for
   comparison. They are not dependencies — nothing imports from them.
 
