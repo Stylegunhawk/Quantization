@@ -341,9 +341,13 @@ number (WER) plus timbre scores computed against the mis-rated reference, on a
 dataset whose tail defect is already proven. Fix the metric, trim the tails,
 then run once for numbers that mean something on both axes.
 
-**Notebook change this argues for: upload artifacts as they are produced, not in
-cell 8 at the end.** Ephemeral Colab disk has now cost this experiment a
-complete run.
+**Notebook change this argued for — now implemented.** Artifacts upload as they
+are produced rather than in cell 8 at the end: patch (j) pushes the 91 MiB
+adapter at each epoch save, and `push_samples()` (defined in cell 1a, called at
+the end of 7a / 7d / 7d-b) pushes each generated wav as soon as it exists. Both
+swallow failures so a network blip cannot cost a generation or kill a run. Cell 8
+survives as an idempotent final sweep. Ephemeral Colab disk cost this experiment
+one complete run; it should not cost a second.
 
 ---
 
