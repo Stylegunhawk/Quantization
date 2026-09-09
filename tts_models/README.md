@@ -11,8 +11,10 @@ Three separate things live here:
 - **The app** — `speak_app.py`, a hotkey that reads your selection aloud with
   the model held resident. Design and root-cause notes: `docs/streaming.md`.
 - **`voice_clone/`** — an *experiment*, not a utility: cloning my own voice with
-  Qwen3-TTS. Zero-shot reaches 55% on a calibrated timbre scale; fine-tuning on
-  1.7 minutes of audio scored 9.5%, below a generic voice. Self-contained —
+  Qwen3-TTS. Zero-shot reaches ~94% on a calibrated timbre scale — which is the
+  median of real recordings of the speaker, so the scale is saturated and cannot
+  rank fine-tunes. Every percentage published before 2026-09-08 was measured
+  against a half-speed reference and is invalid. Self-contained —
   nothing outside it depends on it. Write-up: `voice_clone/README.md`.
 
 Read `CLAUDE.md` before rearranging files: the app resolves `speak_app.py` and

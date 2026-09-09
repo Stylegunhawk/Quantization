@@ -4,8 +4,27 @@ Cloning **my own voice** with Qwen3-TTS. This is an *experiment*, not a utility.
 Nothing in here is wired into the Kokoro Speak app or the MCP server — see
 `../CLAUDE.md` for what must not move.
 
-**Status: zero-shot works at 55%. Fine-tuning failed at 9.5% because the dataset
-was 1.7 minutes. Waiting on ~40 minutes of new recordings.**
+**Status (2026-09-08): the timbre metric was broken and every percentage on this
+page is invalid.** `timbre_score.py` never passed a sample rate to
+`extract_speaker_embedding`, whose `sr` parameter defaults to 24000 and whose guard
+therefore never fired, so the 48kHz reference was decoded at half speed. Corrected,
+zero-shot ICL is **93.6%**, not 55.1% — and 25 real recordings of the speaker score
+**93.4% median**, so the metric has no headroom left and cannot rank fine-tunes at
+all. Use WER, duration-vs-base and listening. `LEGACY_RATE=1` reproduces the old
+numbers exactly for archaeology.
+
+Separately, the LoRA training objective was wrong until 2026-09-08 (upstream shifts
+labels twice — issue #337 / PR #278), which invalidates every fine-tune result taken
+before that date, including the 9.5%.
+
+**The objective fix is now validated.** A control run holding the data constant at
+167 clips / 20.0 min took `codec_eos` emission from **1 of 10 to 7 of 8** GPU fp32
+generations, and
+initial loss from 12.30 — which is *above* the 10.3175 of uniform guessing on this
+weighted-sum objective, i.e. worse than random — to 3.4708. The speech is correct
+and in the right voice in every fp32 file. What remains is a **trailing room-tone
+tail** learned from the clips (median 0.780 s, 11.9% of audio), which makes greedy
+decoding loop; see `FINETUNING.md` §5 and `RUNS.md`.
 
 ---
 
@@ -16,7 +35,20 @@ was 1.7 minutes. Waiting on ~40 minutes of new recordings.**
 | What changes | nothing — weights are frozen | the weights themselves |
 | Input at generation | reference clip, every single time | just `speaker=SPEAKER` |
 | Model | `Qwen3-TTS-12Hz-0.6B-Base` | Base → a CustomVoice-style checkpoint |
-| Result | **55.1%** | **9.5%** |
+| Speaker encoder | present (8.9M params) | **`None`** — `tts_model_type != "base"` |
+| The other mode | — | **unavailable: they are mutually exclusive** |
+| Result | ~~55.1%~~ | ~~9.5%~~ (all timbre percentages below predate the 2026-09-08 reference-rate fix and are INVALID; see `analysis/timbre_score.py` and `FINETUNING.md` §8) |
+
+**Fine-tuning costs you zero-shot ICL, and that is now the decisive trade.**
+`generate_voice_clone` requires `tts_model_type == "base"`
+(`qwen3_tts_model.py:548`) and `generate_custom_voice` requires `custom_voice`
+(`:788`), so one checkpoint cannot do both — and a `custom_voice` checkpoint has
+`speaker_encoder = None` (`modeling_qwen3_tts.py:1822`), so it cannot embed a
+reference take even in principle. With ICL already at the metric's ceiling, the
+honest case for fine-tuning is **deployment**: a named speaker with no reference
+audio at inference, style control, no ICL prompt overhead. Not timbre. To evaluate
+both from one load, load the *base* and register adapters at runtime —
+`notebooks/qwen3tts_infer_colab.ipynb` does this.
 
 `-Base` is the voice-clone model (it ships a `speaker_encoder`, 8.9M params).
 `-CustomVoice` is the named-speaker model — it is Base *minus* the encoder,
@@ -48,11 +80,17 @@ Two calibration errors that inflated the number before they were caught:
    way to you"*. Bandwidth mismatch breaks the scale; split-half fixes it.
 
 Four floor voices rather than one, because any single voice may sit unusually
-close or far. The spread is real: Kokoro alone is 12.7%, Piper is −6.4%.
+close or far. The spread is real, though these particular numbers are pre-fix: Kokoro alone is 12.7%, Piper is −6.4%.
 
 ## Results
 
-| | cosine | scale |
+> **These figures are archived, not current.** All of them were computed against a
+> half-speed reference (see Status). The *cosines* are real measurements; the
+> *percentages* are not, because the reference embedding they were compared to was
+> wrong. Reproduce them with `LEGACY_RATE=1`. Corrected, zero-shot ICL is 93.6% and
+> the scale is saturated.
+
+| | cosine | scale (INVALID) |
 |---|---|---|
 | ceiling (me vs me) | 0.9956 | 100% |
 | **zero-shot ICL** | 0.9272 | **55.1%** (spread 1.0pp over 3 runs) |
@@ -65,7 +103,11 @@ close or far. The spread is real: Kokoro alone is 12.7%, Piper is −6.4%.
 
 Three references, escalating in quality, all scored on the same scale:
 
-| Reference | ICL |
+Pre-fix percentages again — but the *ranking* here survives the metric fix, because
+all three were measured the same wrong way, and picking a reference take is what this
+table was for.
+
+| Reference | ICL (INVALID scale) |
 |---|---|
 | `voice_ref/` — conversational, 16kHz | ~39% |
 | `voice_ref2/` — phonetically varied, *performed* | ~39% |
@@ -207,7 +249,7 @@ content only to ~8kHz regardless of its 48000 container.
 
 Use `scipy.signal.resample_poly(a, 24000, 48000)` — polyphase at an exact 2:1
 ratio. Recovered verbatim in `analysis/history/make_24k.py`. Do not substitute a
-different resampler: `dataset/finetune_24k/` is what produced the 9.5% result, so
+different resampler: `dataset/finetune_24k/` is what produced the (invalidly scored) 9.5% result, so
 changing resamplers would make a new run differ by more than its content.
 
 ## Reproducing
@@ -224,21 +266,50 @@ If missing, regenerate from `tts_models/`: `run_kokoro.py`, `run_piper.py`,
 
 ## Next
 
+0. **Trim the trailing room tone first** — it is a proven defect and a cheaper
+   lever than more audio. The clips teach `speech → 0.780 s of room tone → eos`
+   (11.9% of all audio), which makes greedy decoding loop; see `FINETUNING.md`
+   §5. `analysis/trim_tails.py` (Silero VAD) is wired into `build_dataset.py`
+   and documented in **`TRIMMING.md`** — parameters live there, not here.
+   **Not yet used to build a dataset**, and three earlier designs were found
+   broken *by ear, not by any statistic* — two of them silently produced clips
+   shorter than their own labels. Verify by ear or skip with `NO_TRIM=1`;
+   skipping costs only the termination behaviour. Do not touch interior
+   silence.
 1. Record `scripts/script_{1,2,3}_*.txt` — same room, mic and distance as
-   `voice_ref3`. ~40 minutes total. **This is the binding constraint.**
-2. `analysis/build_dataset.py` to re-segment. Expect 400-600 utterances.
-3. Run the **LoRA** notebook first: ~18M trainable params vs 905.8M means far
-   less capacity to memorise, which is exactly what went wrong at 1.7 min. Also
-   5GB instead of 13GB, and megabyte checkpoints.
+   `voice_ref3`. ~40 minutes total. **No longer clearly the binding
+   constraint:** "data volume is the limit" was inferred from the 9.5% run,
+   which trained a shifted objective *and* was scored on the broken metric.
+   Keep volume as its own variable, moved after the trim.
+2. `analysis/build_dataset.py` to re-segment. The current three-script set gives
+   224 clips / 26.56 min (167 / 20.0 min trained the validated run).
+3. Run the **LoRA** notebook first: 23,789,568 trainable params of 929,578,240
+   (2.56%) means far less capacity to memorise, which is exactly what went wrong
+   at 1.7 min. Peak GPU 9.0 GB. Note the *merged* checkpoints patch (g) writes
+   are 4.1 GB each — it is the bare **adapter** that is small, at 91 MiB, and
+   patch (j) pushes it per epoch so a recycled Colab VM costs a download rather
+   than the whole run.
 4. Drop LR to 5e-6 for full FT (LoRA wants 1e-4 — adapters start at zero).
-5. Score against **55.1%**. Anything below that is worse than doing nothing.
+5. Do **not** score against 55.1% — it was a measurement artifact. Generate a
+   same-session zero-shot ICL baseline and compare against that instead; the
+   training notebook's 7d cell does exactly this. And do not expect the timbre
+   score to settle anything: corrected zero-shot already sits at the median of
+   real recordings of the speaker.
 
 ### Open threads
 
-* All six GPU generation runs failed silently; only CPU/fp32 completed. The
-  notebook now prints stderr and return codes — `RC -9` would mean the system
-  OOM-killed the process (12.7GB system RAM, 3.7GB fp32 checkpoints), anything
-  else is a real Python error. Not yet diagnosed.
+* ~~All six GPU generation runs failed silently; only CPU/fp32 completed.~~
+  **Diagnosed and closed 2026-09-08.** It was fp16, and the mechanism is a
+  chain: fp16 → non-finite logits → `multinomial` on NaN probabilities (CUDA
+  does *not* validate) → an out-of-range token id → the embedding assert at
+  `modeling_qwen3_tts.py:1684`. A 2×2 over precision and sampling separated
+  them: fp16+sampled dies at `TensorCompare.cu:109`, fp16+greedy *survives*
+  (so sampling is the necessary second ingredient), and fp32 generates cleanly
+  on GPU in both modes. Once that assert fires the CUDA context is dead for the
+  whole process, so **restart the runtime, not the cell** — which is why
+  generation runs in a subprocess. Earlier "greedy" runs were never greedy:
+  `subtalker_dosample` defaults to `True` independently
+  (`qwen3_tts_model.py:325/346`), so the code predictor sampled every time.
 * `EasyFinetuning/src/embed_speaker.py:231` **averages** the speaker embedding
   across all clips; we use a single 10s `ref.wav`. Free improvement, untried.
 * `sruckh/Qwen3-TTS-finetune` changes `hidden_states[codec_mask[:, :-1]]` to

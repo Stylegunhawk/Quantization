@@ -51,12 +51,44 @@ to the Homebrew interpreter), so `.venv/bin/python -m <module>` is fine and
 
 ## Experiment invariants
 
-* Score anything new with `voice_clone/analysis/timbre_score.py` before claiming
-  an improvement. The bar is **55.1%** (zero-shot). A full fine-tune on 1.7
-  minutes scored 9.5% — below a generic Kokoro voice.
+* **Do not score against 55.1% — that bar was a measurement artifact.**
+  `timbre_score.py` passed its 48 kHz reference to a 24 kHz-only encoder, so
+  every percentage published before 2026-09-08 was computed against a half-speed
+  reference and is invalid (55.1%, 39.1%, 12.7%, 9.5%). `LEGACY_RATE=1`
+  reproduces them for continuity. Corrected, zero-shot ICL is **93.6%**, which
+  is the *median of real recordings of the speaker* — so the scale is saturated
+  and cannot rank fine-tunes at all.
+* Use **WER** and **duration vs a same-session base baseline** as the
+  quantitative metrics; both are immune to the reference rate and to room tone.
+  Read the timbre score only as a gross-failure check (is it 90% or 10%). On
+  material this quiet the user's own ears outrank the number.
 * Do not retrain on the 1.7-minute dataset. More epochs cannot add information
-  that is not in 29 clips. The constraint is data volume; see
-  `voice_clone/README.md`.
+  that is not in 29 clips. **But note the reason is no longer established:**
+  "the constraint is data volume" was inferred from the 9.5% run, which trained
+  a shifted objective (upstream issue #337 / PR #278) *and* was scored on the
+  broken metric. No pre-2026-09-08 result says anything about method or volume.
+  **This does not exonerate volume** — 1.7 min / 29 clips is tiny by any TTS
+  standard, so volume remains the leading hypothesis *on priors*; it simply was
+  never measured. What would settle it: 20.0 min vs 26.56 min with the objective
+  held constant, which is what the next two runs give.
+* Fine-tuning **costs** zero-shot ICL. `generate_voice_clone` requires
+  `tts_model_type == "base"` and `generate_custom_voice` requires
+  `custom_voice`; a `custom_voice` checkpoint also has `speaker_encoder = None`,
+  so it cannot embed a reference take even in principle. With ICL already at the
+  metric's ceiling, fine-tuning's case is deployment (named speaker, no
+  reference audio at inference, style control), not timbre.
+* Full write-up of both defects and the run that found them:
+  `voice_clone/RUNS.md`.
+* **`recordings/raw/` is auto-ingested — do not put probe takes there.**
+  `build_dataset.py:38-39` globs every `*.wav`/`*.m4a` in `recordings/raw/` and
+  pairs them by stem, so any take dropped in becomes training clips silently.
+  A/B probes belong in `recordings/isolation_test/`; reference takes in
+  `voice_ref*/`.
+* Trailing non-speech is trimmed by `analysis/trim_tails.py` (Silero VAD) —
+  parameters in `voice_clone/TRIMMING.md`. **Not yet used to build a dataset**,
+  and three earlier designs were caught by ear after passing every aggregate
+  check, two of them producing clips shorter than their own labels. Verify by ear
+  or skip with `NO_TRIM=1`; skipping costs only termination behaviour.
 * `voice_clone/reference/` holds two cloned third-party repos, kept for
   comparison. They are not dependencies — nothing imports from them.
 
