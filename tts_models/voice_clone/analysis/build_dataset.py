@@ -23,6 +23,8 @@ from mlx_audio.stt.generate import generate_transcription
 from mlx_audio.stt.utils import load_model
 from num2words import num2words
 
+from trim_tails import PAD as PAD_TAIL, trim_tail
+
 HERE = Path(__file__).resolve().parent
 EXP = HERE.parent
 
@@ -78,6 +80,29 @@ GAP = 6
 # capture short-utterance breathing, which passage 77 says outright differs from
 # long-sentence breathing.
 MIN_SEC, MAX_SEC, PAD = 0.4, 25.0, 0.12
+
+# Trailing non-speech is trimmed to a CONSTANT pad (trim_tails.PAD, 0.25s), so
+# the PAD above now governs only the LEADING breath. Untrimmed, the set carried
+# 0.780s of trailing non-speech at the median but 2.620s at the max, and it is
+# that VARIANCE that teaches unpredictable termination: room-tone frames are
+# near-identical and low-entropy, so greedy decoding after them picks another
+# and enters an absorbing loop only the token cap ends. Measured on the 9.5%
+# run: 8.04s for a sentence the base model finished in 5.84s.
+#
+# This buys TERMINATION, not cleanliness. The background here is a distant bus
+# engine at 80-300Hz, and it sits in inter-word gaps as much as in the tail --
+# measured rumble/speech ratio over 248 clips barely moves, median 0.374 ->
+# 0.393, worst clip 2.31 -> 2.34 (s1_p038). Two clips of 248 exceed 5x the
+# median (s1_p055, s1_p038); at that rate it is not worth filtering.
+#
+# NO_TRIM=1 rebuilds the pre-trim dataset, mirroring timbre_score.py's
+# LEGACY_RATE=1: the 20-min control run trained on untrimmed clips, so
+# reproducing it has to stay possible.
+NO_TRIM = os.environ.get("NO_TRIM") == "1"
+
+# Held-out fraction, per take. 8% of 244 gives 20 clips / ~2.1 min -- enough
+# for a val-loss curve, small enough that the training set stays the point.
+VAL_FRAC = 0.08
 
 # 24kHz is the tokenizer's native rate, NOT an upload-size saving. Verified
 # against upstream, not a fork -- reference/upstream_dataset.py, fetched from
@@ -257,7 +282,7 @@ def main() -> None:
     model = load_model("mlx-community/parakeet-tdt-0.6b-v3")
     tmp = os.environ.get("TMPDIR", "/tmp") + "/w"
 
-    rows, report, n, total = [], [], 0, 0.0
+    rows, report, n, total, trimmed = [], [], 0, 0.0, 0.0
     for src in SOURCES:
         # Clip names carry take + passage number (s2_p073.wav), not a running
         # counter. alignment_review.json reports a flagged clip by take and
@@ -278,9 +303,19 @@ def main() -> None:
         audio, sr = to_target(audio, sr)
         for r in matched:
             n += 1
-            total += r["end"] - r["start"]
+            clip = audio[int(r["start"] * sr) : int(r["end"] * sr)]
+            if not NO_TRIM:
+                clip, tinfo = trim_tail(clip, sr, n_words=len(r["text"].split()))
+                trimmed += tinfo["removed"]
+                # A guard refusal returns the clip untouched, which is safe but
+                # must be visible: it means the detector and the label disagree.
+                if tinfo["verdict"].startswith("rejected"):
+                    notes.append({"passage": r["num"], "coverage": round(r["cov"], 2),
+                                  "verdict": f"kept untrimmed -- {tinfo['verdict']}",
+                                  "script": r["text"]})
+            total += len(clip) / sr
             path = OUT / "wavs" / f"s{tag}_p{r['num']:03d}.wav"
-            sf.write(str(path), audio[int(r["start"] * sr) : int(r["end"] * sr)], sr)
+            sf.write(str(path), clip, sr)
             rows.append({"audio": f"./wavs/{path.name}", "text": r["text"],
                          "ref_audio": "./ref.wav"})
         report += [{"take": src.name, **x} for x in notes]
@@ -290,16 +325,55 @@ def main() -> None:
     # so varying it would make the speaker embedding a moving target.
     audio, sr = to_target(*decode(REF_TAKE))
     sf.write(str(OUT / "ref.wav"), audio[: int(10 * sr)], sr)
-    (OUT / "train_raw.jsonl").write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+    # Train/val split, written HERE rather than by hand. The 20-clip split used
+    # by the 20-min run was produced by an ad-hoc command (RUNS.md: "exists
+    # locally, not yet wired into sft_12hz.py"), so a rebuild rewrote
+    # train_raw.jsonl with every clip while val_raw.jsonl still named 20 of
+    # them -- a silent train/val leak, and the failure is invisible: val loss
+    # simply reads better than it should.
+    #
+    # The split is STICKY: an existing val_raw.jsonl is honoured clip-for-clip,
+    # because a val set that reshuffles on rebuild cannot compare two runs. It
+    # is only generated when absent, stratified by take so all three scripts are
+    # represented, seed 0.
+    val_file = OUT / "val_raw.jsonl"
+    keep = set()
+    if val_file.exists():
+        keep = {json.loads(l)["audio"] for l in val_file.read_text().splitlines() if l.strip()}
+        missing = keep - {r["audio"] for r in rows}
+        if missing:
+            print(f"WARNING: {len(missing)} val clips no longer align and are dropped "
+                  f"from the split: {', '.join(sorted(m.split('/')[-1] for m in missing))}")
+    else:
+        import random
+
+        rng = random.Random(0)
+        by_take: dict[str, list[str]] = {}
+        for r in rows:
+            by_take.setdefault(r["audio"].split("/")[-1][:2], []).append(r["audio"])
+        for take, items in sorted(by_take.items()):
+            keep.update(rng.sample(sorted(items), max(1, round(len(items) * VAL_FRAC))))
+
+    train = [r for r in rows if r["audio"] not in keep]
+    val = [r for r in rows if r["audio"] in keep]
+    assert not ({r["audio"] for r in train} & {r["audio"] for r in val}), "train/val overlap"
+    (OUT / "train_raw.jsonl").write_text("\n".join(json.dumps(r) for r in train) + "\n")
+    val_file.write_text("\n".join(json.dumps(r) for r in val) + "\n")
     (OUT / "alignment_review.json").write_text(json.dumps(report, indent=1))
 
-    print(f"\n{n} clips @ {TARGET_SR}Hz, {total:.1f}s ({total / 60:.1f} min) "
-          f"-> {OUT}/train_raw.jsonl")
+    print(f"\n{n} clips @ {TARGET_SR}Hz, {total:.1f}s ({total / 60:.1f} min)")
+    print(f"  train {len(train):3d} -> {OUT}/train_raw.jsonl")
+    print(f"  val   {len(val):3d} -> {val_file}"
+          f"{' (kept from the existing split)' if val else ''}")
+    if NO_TRIM:
+        print("NO_TRIM=1: trailing non-speech left in place (pre-trim dataset)")
+    else:
+        print(f"trimmed {trimmed:.1f}s of trailing non-speech to a {PAD_TAIL}s pad")
     dropped = [x for x in report if x["verdict"].startswith("dropped")]
     print(f"{len(dropped)} dropped, {len(report) - len(dropped)} kept but flagged "
           f"-> {OUT}/alignment_review.json")
     if total < 600:
-        print(f"WARNING: {total / 60:.1f} min. The 1.7-min run scored 9.5%, below a "
+        print(f"WARNING: {total / 60:.1f} min. The 1.7-min run failed outright, below a "
               f"generic TTS voice. Target 30-45 min before training again.")
 
 
