@@ -29,9 +29,12 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -109,7 +112,10 @@ VOCAB_CUTOFF = 0.75                  # fuzzy threshold; see apply_vocab for the 
 DICT_FILE = Path("/usr/share/dict/words")
 _DICT = None                         # the word list, loaded once on first use
 VOCAB_EXAMPLE = HERE / "vocab.example.txt"   # tracked seed list; vocab.txt is not
-SAMPLE_RATE = 16000          # what Qwen3-ASR and Whisper both expect; avoids a resample
+SAMPLE_RATE = 16000          # what every speech model here expects
+# What gets saved. The Mac mic's native rate, kept because lost detail can't be added back:
+# voice cloning trains at 24kHz, speech models at 16kHz, and 48 divides evenly into both.
+RECORD_RATE = 48000
 # Pin the language. Qwen3-ASR is multilingual and auto-detects, and given near-silence it
 # does not return nothing — it confabulates in whatever language it guessed. Two recordings
 # of an empty room produced fluent Devanagari and Chinese, which auto-paste would have put
@@ -198,7 +204,7 @@ METER_WIDTH = 16
 # panel's callAfter never painted, while PortAudio dropped ~80% of the input it could not hand
 # over in time. One 100ms block
 # instead of a hundred 1ms ones fixes all three at once, and matches the meter's refresh rate.
-BLOCK_FRAMES = SAMPLE_RATE // 10
+BLOCK_FRAMES = RECORD_RATE // 10
 DEBUG = bool(os.environ.get("DICTATE_DEBUG"))   # verbose key + panel tracing
 
 # Filled in by main(). Declared here so importing this module (a --check run, a test) cannot
@@ -253,9 +259,117 @@ def open_input_stream(on_block) -> sd.InputStream:
     sd._terminate()
     sd._initialize()
     return sd.InputStream(
-        samplerate=SAMPLE_RATE, channels=1, dtype="float32", blocksize=BLOCK_FRAMES,
+        samplerate=RECORD_RATE, channels=1, dtype="int16", blocksize=BLOCK_FRAMES,
         callback=lambda indata, frames, t, status: on_block(indata.copy()),
     )
+
+
+def block_levels(block: np.ndarray) -> tuple[float, float]:
+    """RMS and peak of one int16 block, on a 0-1 scale."""
+    x = block.astype("float32") / 32768
+    return float(np.sqrt(np.mean(np.square(x)))), float(np.abs(x).max())
+
+
+def clip_path(prefix: str = "") -> Path:
+    """A timestamped path no clip has used, on disk or in the log.
+
+    The log matters because a synced clip's file is gone. Local time can repeat (a clock
+    change, a flight west), and a reused name would attach one clip's row to another's audio.
+    """
+    CAPTURE_DIR.mkdir(exist_ok=True)
+    stem = f"{prefix}{time.strftime('%Y%m%d-%H%M%S')}"
+    logged = ""
+    if CAPTURE_LOG.exists():
+        with CAPTURE_LOG.open(encoding="utf-8") as f:
+            logged = "".join(line for line in f if stem in line)
+    name, n = f"{stem}.wav", 1
+    while (CAPTURE_DIR / name).exists() or f'"{name}"' in logged:
+        n += 1
+        name = f"{stem}-{n}.wav"
+    return CAPTURE_DIR / name
+
+
+def save_wav(path: Path, blocks: list[np.ndarray]) -> None:
+    """Write int16 blocks as 48kHz mono PCM_16, one at a time so a long clip is never held
+    twice. Mode "x" refuses to replace an existing clip."""
+    with sf.SoundFile(path, "x", samplerate=RECORD_RATE, channels=1, subtype="PCM_16") as f:
+        for block in blocks:
+            f.write(block.reshape(-1))
+
+
+def _lowpass(taps: int = 97, cutoff: float = 7400.0) -> np.ndarray:
+    """Windowed-sinc filter that removes what a 16kHz signal cannot hold."""
+    n = np.arange(taps) - (taps - 1) / 2
+    h = np.sinc(2 * cutoff / RECORD_RATE * n) * np.kaiser(taps, 8.0)
+    return (h / h.sum()).astype("float32")
+
+
+LOWPASS = _lowpass()
+
+
+class Downsampler:
+    """48kHz int16 in, 16kHz float32 out, seamless across blocks. Never call it from the audio
+    callback.
+
+    Plain numpy on purpose: mlx_audio can resample a 48kHz file itself, but it does so with
+    scipy.signal, which costs ~50MB resident and ~0.1s per 14s clip.
+    """
+
+    def __init__(self) -> None:
+        self.tail = np.zeros(len(LOWPASS) - 1, "float32")
+
+    def push(self, block: np.ndarray) -> np.ndarray:
+        x = block.reshape(-1).astype("float32") / 32768
+        if len(x) % 3:   # only ever the last block of a file; mic blocks are always 4800
+            x = np.pad(x, (0, 3 - len(x) % 3))
+        x = np.concatenate([self.tail, x])
+        self.tail = x[-len(self.tail):].copy()
+        return np.convolve(x, LOWPASS, "valid")[::3].astype("float32")
+
+
+def model_audio(blocks: list[np.ndarray]) -> mx.array:
+    """The 16kHz copy a model transcribes. Empties `blocks`, so the 48kHz audio is freed
+    before the model runs."""
+    out = np.empty(sum(-(-len(b) // 3) for b in blocks), "float32")
+    down, at = Downsampler(), 0
+    for block in blocks:
+        piece = down.push(block)
+        out[at:at + len(piece)] = piece
+        at += len(piece)
+    blocks.clear()
+    return mx.array(out)
+
+
+def recording_context(app: str | None) -> dict:
+    """What can't be recovered from a clip later: the app in front, the mic and its level.
+
+    Call it after the stream opens, which is when PortAudio has re-read the device list. It
+    must never raise: the mic is already open, so an error here would leave it running.
+    """
+    context = {"app": app, "mic": None, "mic_rate": None, "input_volume": None}
+    try:
+        device = sd.query_devices(kind="input")
+        context["mic"] = device["name"]
+        context["mic_rate"] = int(device["default_samplerate"])
+    except Exception as exc:
+        print(f"could not read the mic's details: {exc!r}")
+
+    def read_volume() -> None:   # ~0.2s, so off the recording path
+        try:
+            out = subprocess.run(["osascript", "-e", "input volume of (get volume settings)"],
+                                 capture_output=True, text=True, timeout=2).stdout
+            context["input_volume"] = int(out)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass                 # some mics have no software volume: "missing value"
+
+    threading.Thread(target=read_volume, daemon=True).start()
+    return context
+
+
+def frontmost_name() -> str | None:
+    """Name of the app in front. Never its window title, which can hold private text."""
+    app = NSWorkspace.sharedWorkspace().frontmostApplication()
+    return str(app.localizedName()) if app is not None else None
 
 
 def load_vocab(path: Path = VOCAB_FILE) -> tuple[list[str], dict[str, str]]:
@@ -356,8 +470,32 @@ def apply_vocab(text: str, terms: list[str], aliases: dict[str, str]) -> str:
     return re.sub(r"[A-Za-z0-9'\-]+", fix, text)
 
 
-def transcribe(model, wav_path: Path) -> str:
-    """One clip in, text out. Same call path as run_qwen3_asr_mlx.py, so the benchmark
+@dataclass
+class Transcript:
+    """What the model heard. `raw_text` is before vocabulary fixes; `words` is
+    [text, start, end] per word, in seconds, for models that report it (Parakeet)."""
+    text: str
+    raw_text: str | None
+    words: list[list] | None
+
+
+def word_timings(result: object) -> list[list] | None:
+    """Merge Parakeet's sub-word tokens into words. None for models without token times."""
+    sentences = getattr(result, "sentences", None)
+    if not sentences:
+        return None
+    words: list[list] = []
+    for token in (token for sentence in sentences for token in sentence.tokens):
+        if token.text.startswith(" ") or not words:
+            words.append([token.text.strip(), token.start, token.end])
+        else:
+            words[-1][0] += token.text
+            words[-1][2] = token.end
+    return [[text, round(start, 2), round(end, 2)] for text, start, end in words if text]
+
+
+def transcribe(model, audio: Path | mx.array) -> Transcript:
+    """One clip in, text out. Takes a file, or 16kHz samples from model_audio(). Same call path as run_qwen3_asr_mlx.py, so the benchmark
     numbers in docs/RESULTS.md describe this app's latency directly.
 
     The vocabulary is applied twice over: as Qwen3-ASR's `system_prompt`, which biases
@@ -367,7 +505,8 @@ def transcribe(model, wav_path: Path) -> str:
     """
     terms, aliases = load_vocab()
     result = generate_transcription(
-        model=model, audio=str(wav_path), language=LANGUAGE,
+        model=model, audio=audio if isinstance(audio, mx.array) else str(audio),
+        language=LANGUAGE,
         output_path=str(CAPTURE_DIR / "last_transcript"), format="txt", verbose=False,
         # Dropped by generate_transcription for models whose generate() has no such
         # parameter (whisper), so this stays valid if REPO changes.
@@ -377,7 +516,8 @@ def transcribe(model, wav_path: Path) -> str:
         # generate_transcription also writes output_path, so it can plausibly return None;
         # str(None) would paste the word "None" into your document.
         raise RuntimeError(f"no .text on {type(result).__name__}: {result!r}")
-    return apply_vocab(result.text.strip(), terms, aliases)
+    raw = result.text.strip()
+    return Transcript(apply_vocab(raw, terms, aliases), raw, word_timings(result))
 
 
 def paste(text: str, auto: bool = AUTO_PASTE) -> None:
@@ -450,21 +590,29 @@ def vocab_stable(text: str, terms: list[str], aliases: dict[str, str]) -> str:
     return apply_vocab(text[:cut], terms, aliases) + text[cut:] if cut else text
 
 
-def log_capture(wav_path: Path, text: str, seconds: float, latency: float,
-                repo: str = REPO, mode: str = "batch") -> None:
-    """Append the labelled pair. This is the WER corpus docs/RESULTS.md says is missing:
-    you know what you actually said, so every dictation is a free ground-truth sample.
+LOG_LOCK = threading.Lock()   # two clips can finish at once
 
-    `mode` matters when reading the numbers: a batch latency is the whole transcription, a
-    live one is only the wait after you stop, so their rtf columns are not comparable.
+
+def log_capture(wav_path: Path | None, transcript: Transcript, seconds: float, latency: float,
+                repo: str, mode: str, status: str, context: dict,
+                log_path: Path | None = None) -> None:
+    """Append one row per recording: the audio, what was heard, and the conditions.
+
+    `status` is ok, empty (nothing recognised), failed (transcription broke, audio kept) or
+    cancelled (esc, no audio kept). `mode` matters when reading the numbers: a batch latency
+    is the whole transcription, a live one is only the wait after you stop, so their rtf
+    columns are not comparable. Rows from before 2026-12-22 lack the later fields.
     """
     row = {
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "model": repo, "mode": mode, "wav": wav_path.name, "text": text,
+        "model": repo, "mode": mode, "wav": wav_path.name if wav_path else None,
+        "text": transcript.text,
         "audio_seconds": round(seconds, 3), "latency_s": round(latency, 3),
         "rtf": round(latency / seconds, 4) if seconds else None,
+        "status": status, "raw_text": transcript.raw_text, "words": transcript.words,
+        "sample_rate": RECORD_RATE if wav_path else None, **context,
     }
-    with CAPTURE_LOG.open("a") as f:
+    with LOG_LOCK, (log_path or CAPTURE_LOG).open("a") as f:
         f.write(json.dumps(row) + "\n")
 
 
@@ -765,17 +913,21 @@ class Recorder:
         self.level = 0.0   # written by the audio callback, read by the meter thread
         self.peak = 0.0
         self.target = None   # the app to paste back into, captured before we take focus
+        self.context: dict = {}
 
     def toggle(self) -> None:
         with self.lock:
             if self.stream is None:
                 self._start()
                 return
+            # Taken together under the lock: the next clip can start while this one is still
+            # being transcribed, and must not swap its app and mic into this clip's row.
             blocks, self.blocks = self.blocks, []
+            context = self.context
             stream, self.stream = self.stream, None
         stream.stop()
         stream.close()
-        self._finish(blocks)
+        self._finish(blocks, context)
 
     def close(self) -> None:
         """Stop and release. Batch transcription happens on a worker too, but it holds only the
@@ -786,8 +938,8 @@ class Recorder:
         """Audio callback. Keep it to arithmetic: this runs on PortAudio's realtime thread,
         where anything slow shows up as dropped input rather than as an error."""
         self.blocks.append(block)
-        self.level = float(np.sqrt(np.mean(np.square(block))))
-        self.peak = max(self.peak, float(np.abs(block).max()))
+        self.level, peak = block_levels(block)
+        self.peak = max(self.peak, peak)
 
     def _start(self) -> None:
         self.blocks = []
@@ -804,6 +956,8 @@ class Recorder:
         self.ui.show(f"🔴 recording…   {HOTKEY_NAME} to stop")
         self.stream = open_input_stream(self._on_block)
         self.stream.start()
+        self.context = recording_context(
+            str(self.target.localizedName()) if self.target is not None else None)
         print("recording…")
         threading.Thread(target=self._tick, args=(self.session,), daemon=True).start()
         # Auto-stop guard. A timer rather than a check inside the callback, so it fires even
@@ -851,11 +1005,14 @@ class Recorder:
             if self.stream is None:
                 return
             self.blocks = []
+            context, seconds = self.context, time.perf_counter() - self.started
             stream, self.stream = self.stream, None
             self.session += 1
         stream.stop()
         stream.close()
         print("cancelled")
+        log_capture(None, Transcript("", None, None), seconds, 0.0, self.repo, "batch",
+                    "cancelled", context)
         self.ui.icon(ICON_IDLE)
         self._restore_focus()
 
@@ -891,15 +1048,14 @@ class Recorder:
         self.ui.status(text if len(text) <= 64 else text[:63] + "…")
         time.sleep(HOLD_SECONDS)
 
-    def _finish(self, blocks: list[np.ndarray]) -> None:
+    def _finish(self, blocks: list[np.ndarray], context: dict) -> None:
         self.ui.icon(ICON_BUSY)
         try:
             if not blocks:
                 print("nothing recorded — is Microphone permission granted?")
                 self._flash("nothing recorded — check Microphone permission")
                 return
-            audio = np.concatenate(blocks).reshape(-1)
-            seconds = len(audio) / SAMPLE_RATE
+            seconds = sum(len(block) for block in blocks) / RECORD_RATE
             if seconds < MIN_SECONDS:
                 print(f"too short ({seconds:.2f}s), ignored")
                 self._flash(f"too short ({seconds:.2f}s), ignored")
@@ -909,35 +1065,60 @@ class Recorder:
             # another language — and AUTO_PASTE would put that in your document. Measured off
             # the clip rather than self.peak so a recording started immediately after this one
             # can't overwrite the value mid-check.
-            peak = float(np.abs(audio).max())
+            peak = max(block_levels(block)[1] for block in blocks)
             if peak < SILENCE_PEAK:
                 print(f"silent clip (peak {peak:.5f}), not transcribed")
                 self._flash("nothing heard — check Microphone permission")
                 return
 
-            CAPTURE_DIR.mkdir(exist_ok=True)
-            wav_path = CAPTURE_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}.wav"
-            sf.write(wav_path, audio, SAMPLE_RATE)
+            wav_path = clip_path()
+            save_wav(wav_path, blocks)
+            audio = model_audio(blocks)
 
             self.ui.status(f"⏳ transcribing {seconds:.1f}s…")
             t0 = time.perf_counter()
-            text = transcribe(self.model, wav_path)
-            latency = time.perf_counter() - t0
+            try:
+                heard = transcribe(self.model, audio)
+            except Exception as exc:
+                print(f"transcription failed, {wav_path.name} kept: {exc!r}")
+                log_capture(wav_path, Transcript("", None, None), seconds,
+                            time.perf_counter() - t0, self.repo, "batch", "failed", context)
+                self._flash("transcription failed — audio saved")
+                return
+            text, latency = heard.text, time.perf_counter() - t0
             print(f"{seconds:.2f}s audio → {latency:.2f}s (RTF {latency / seconds:.3f}): {text!r}")
 
+            log_capture(wav_path, heard, seconds, latency, self.repo, "batch",
+                        "ok" if text else "empty", context)
             if not text:
                 print("empty transcript, nothing pasted")
                 self._flash("empty transcript — nothing heard")
                 return
-            log_capture(wav_path, text, seconds, latency, self.repo)
             # No panel flash of the transcript on the way out: it would mean either delaying
             # the paste by HOLD_SECONDS or re-activating this app immediately after posting
             # ⌘V, and a keystroke the target app has not processed yet does not survive that.
             # The text appearing in your document is the feedback.
             paste(text, auto=AUTO_PASTE and self._restore_focus())
         finally:
+            # MLX keeps the buffers it used for reuse. Measured on Parakeet: 391-1428MB held
+            # between clips, and no slower without it. After the paste, so it delays nothing.
+            mx.clear_cache()
             self.ui.icon(ICON_IDLE)
             self.ui.hide()
+
+
+@dataclass
+class LiveTake:
+    """One live recording. Its mic callback and worker hold this object rather than reading
+    the session, so a quick restart can't mix two recordings."""
+    blocks: list[np.ndarray] = field(default_factory=list)        # kept for captures/
+    audio: queue.Queue = field(default_factory=queue.Queue)       # the same blocks, to decode
+    stop: threading.Event = field(default_factory=threading.Event)     # you pressed stop
+    closed: threading.Event = field(default_factory=threading.Event)   # the last block is in
+    context: dict = field(default_factory=dict)
+    typed: str = ""
+    stopped_at: float = 0.0
+    failed: bool = False
 
 
 class LiveSession:
@@ -957,11 +1138,7 @@ class LiveSession:
         self.model, self.ui, self.repo = model, ui, repo
         self.lock = threading.Lock()
         self.stream = None
-        self.audio: queue.Queue = queue.Queue()
-        self.running = False
-        self.typed = ""
-        self.blocks: list[np.ndarray] = []   # kept for captures/, not for decoding
-        self.stopped = 0.0
+        self.take: LiveTake | None = None
         self.worker = None
 
     def toggle(self) -> None:
@@ -969,11 +1146,15 @@ class LiveSession:
             if self.stream is None:
                 self._start()
                 return
-            self.running = False          # the worker drains, finalises, then types the fix
-            self.stopped = time.perf_counter()
+            take = self.take
+            take.stopped_at = time.perf_counter()
+            take.stop.set()               # the worker finalises, types the fix, then saves
             stream, self.stream = self.stream, None
-        stream.stop()
-        stream.close()
+        try:
+            stream.stop()
+            stream.close()
+        finally:
+            take.closed.set()
 
     def cancel(self) -> None:
         """esc, and what Engine.switch calls before swapping. Must be a no-op when idle: this
@@ -995,26 +1176,24 @@ class LiveSession:
         self.worker = None
 
     def _start(self) -> None:
-        self.typed = ""
-        self.running = True
-        self.audio = queue.Queue()
-        self.blocks = []
-        self.stopped = 0.0
+        take = self.take = LiveTake()
         self.ui.icon(ICON_RECORDING)
-        self.stream = open_input_stream(self._on_block)
+        app = frontmost_name()
+        self.stream = open_input_stream(lambda block: self._on_block(take, block))
         self.stream.start()
-        self.worker = threading.Thread(target=self._run, daemon=True)
+        take.context = recording_context(app)
+        self.worker = threading.Thread(target=self._run, args=(take, self.worker), daemon=True)
         self.worker.start()
         print("live: speak — text appears as you go")
 
-    def _on_block(self, block: np.ndarray) -> None:
+    def _on_block(self, take: LiveTake, block: np.ndarray) -> None:
         """PortAudio's realtime thread: hand the block to the decoder and keep a copy. Both are
         cheap; anything slow here shows up as dropped input rather than as an error."""
-        mono = block[:, 0].copy()
-        self.audio.put(mono)
-        self.blocks.append(mono)
+        take.blocks.append(block)
+        if not take.failed:      # nothing is left to decode it
+            take.audio.put(block)
 
-    def _chunks(self):
+    def _chunks(self, take: LiveTake):
         """Mic blocks -> encoder chunks, keeping every cache alive across the whole session.
 
         This is the model's own O(n) streaming path: the mel frontend emits only frames whose
@@ -1029,12 +1208,13 @@ class LiveSession:
 
         mel = StreamingLogMelSpectrogram(self.model.preprocessor_config)
         state = ConformerStreamingState(self.model.encoder, att_context_size=LIVE_ACS)
-        while self.running:
+        down = Downsampler()
+        while not take.stop.is_set():
             try:
-                block = self.audio.get(timeout=0.2)
+                block = take.audio.get(timeout=0.2)
             except queue.Empty:
                 continue
-            frames = mel.push(mx.array(block))
+            frames = mel.push(mx.array(down.push(block)))
             if frames.shape[1]:
                 for encoded in state.push(frames):
                     yield self.model.apply_prompt(encoded, LIVE_LANGUAGE)
@@ -1043,52 +1223,67 @@ class LiveSession:
         for encoded in state.push(frames, final=True):
             yield self.model.apply_prompt(encoded, LIVE_LANGUAGE)
 
-    def _run(self) -> None:
-        terms, aliases = load_vocab()
-        text = ""
+    def _run(self, take: LiveTake, previous: threading.Thread | None) -> None:
+        text, terms, aliases = "", [], {}
         try:
+            # One decoder at a time: a quick restart would otherwise run two on one model and
+            # interleave their typing. Audio queues meanwhile, so nothing is missed.
+            if previous is not None:
+                previous.join()
+            terms, aliases = load_vocab()
             # _decode_prompted_chunks keeps the RNN-T decoder state across chunks and yields
             # the cumulative transcript. ponytail: it is private (leading underscore). The
             # public stream_generate() only accepts a finished array, which cannot be a live
             # mic; pin mlx_audio if an upgrade renames this.
-            for result in self.model._decode_prompted_chunks(self._chunks()):
+            for result in self.model._decode_prompted_chunks(self._chunks(take)):
                 text = vocab_stable(result.text, terms, aliases)
-                self._emit(text)
+                self._emit(take, text)
         except Exception as exc:                       # a dead worker must not look like silence
-            print(f"live transcription failed: {exc!r}")
+            take.failed = True
+            print(f"live transcription failed, still recording until you stop: {exc!r}")
         finally:
-            if text:
-                self._emit(apply_vocab(text, terms, aliases))   # fix the last word too
+            try:
+                if text:
+                    self._emit(take, apply_vocab(text, terms, aliases))   # fix the last word too
+            except Exception as exc:
+                take.failed = True
+                print(f"could not type the last words: {exc!r}")
             # Print the transcript, not just its length: the field it was typed into is not a
             # record you can review later, and a live session used to leave nothing else.
-            tail = time.perf_counter() - self.stopped if self.stopped else 0.0
-            print(f"live: done in {tail:.2f}s after stop — {len(self.typed)} chars: "
-                  f"{self.typed!r}")
-            self._save(tail)
-            self.ui.icon(ICON_IDLE)
+            tail = time.perf_counter() - take.stopped_at if take.stopped_at else 0.0
+            print(f"live: done in {tail:.2f}s after stop — {len(take.typed)} chars: "
+                  f"{take.typed!r}")
+            # After a failure you may still be talking, and even on a clean stop the last
+            # block lands just after the signal. Save once the mic has really closed.
+            take.closed.wait()
+            try:
+                self._save(take, tail)
+            finally:
+                mx.clear_cache()        # same reason as Recorder._finish
+                if self.take is take:   # a newer recording owns the icon now
+                    self.ui.icon(ICON_IDLE)
 
-    def _save(self, tail: float) -> None:
+    def _save(self, take: LiveTake, tail: float) -> None:
         """Write the clip and its transcript, so live rows sit beside batch rows on the same
         footing. `tail` is the wait *after* you stop, not the time to transcribe the whole
         clip: live mode has already done most of the work by then, which is the point of it.
         """
-        blocks, self.blocks = self.blocks, []
-        if not blocks or not self.typed:
+        seconds = sum(len(block) for block in take.blocks) / RECORD_RATE
+        if seconds < MIN_SECONDS or max(block_levels(b)[1] for b in take.blocks) < SILENCE_PEAK:
             return
-        audio = np.concatenate(blocks)
-        seconds = len(audio) / SAMPLE_RATE
-        CAPTURE_DIR.mkdir(exist_ok=True)
-        wav_path = CAPTURE_DIR / f"live-{time.strftime('%Y%m%d-%H%M%S')}.wav"
-        sf.write(wav_path, audio, SAMPLE_RATE)
-        log_capture(wav_path, self.typed, seconds, tail, self.repo, mode="live")
+        wav_path = clip_path("live-")
+        save_wav(wav_path, take.blocks)
+        status = "failed" if take.failed else "ok" if take.typed else "empty"
+        log_capture(wav_path, Transcript(take.typed, None, None), seconds, tail, self.repo,
+                    "live", status, take.context)
 
-    def _emit(self, text: str) -> None:
-        back, addition = diff_update(self.typed, text)
+    def _emit(self, take: LiveTake, text: str) -> None:
+        back, addition = diff_update(take.typed, text)
         if not back and not addition:
             return
         press_backspace(back)
         type_text(addition)
-        self.typed = text
+        take.typed = text
 
 
 class Engine:
@@ -1304,16 +1499,20 @@ def cli_live(path: str) -> None:
     from mlx_audio.stt.models.nemotron_asr.streaming import ConformerStreamingState
 
     model = load_model(LIVE_REPO)
-    audio, sr = sf.read(path, dtype="float32")
-    assert sr == SAMPLE_RATE, f"{path} is {sr}Hz, expected {SAMPLE_RATE}"
+    sr = sf.info(path).samplerate
+    assert sr in (SAMPLE_RATE, RECORD_RATE), f"{path} is {sr}Hz, expected 16000 or 48000"
+    if sr == RECORD_RATE:
+        audio = np.array(model_audio([sf.read(path, dtype="int16")[0]]))
+    else:
+        audio, _ = sf.read(path, dtype="float32")
     terms, aliases = load_vocab()
 
     mel = StreamingLogMelSpectrogram(model.preprocessor_config)
     state = ConformerStreamingState(model.encoder, att_context_size=LIVE_ACS)
 
     def chunks():
-        for i in range(0, len(audio), BLOCK_FRAMES):
-            frames = mel.push(mx.array(audio[i:i + BLOCK_FRAMES]))
+        for i in range(0, len(audio), SAMPLE_RATE // 10):
+            frames = mel.push(mx.array(audio[i:i + SAMPLE_RATE // 10]))
             if frames.shape[1]:
                 for encoded in state.push(frames):
                     yield model.apply_prompt(encoded, LIVE_LANGUAGE)
@@ -1336,7 +1535,7 @@ def cli_live(path: str) -> None:
               + (f"  (after {back} backspaces)" if back else ""))
         typed = text
     final = apply_vocab(typed, terms, aliases)
-    seconds, compute = len(audio) / sr, time.perf_counter() - t0
+    seconds, compute = len(audio) / SAMPLE_RATE, time.perf_counter() - t0
     print(f"\n{seconds:.1f}s audio | first text at {first:.2f}s | {updates} updates, "
           f"{revisions} revisions | compute {compute:.2f}s (RTF {compute / seconds:.3f})")
     print(f"final: {final!r}")
@@ -1351,9 +1550,11 @@ def cli_file(path: str) -> None:
     """
     model = load_and_warm(*MODELS[load_choice()])
     t0 = time.perf_counter()
-    text = transcribe(model, Path(path))
+    heard = transcribe(model, Path(path))
+    text = heard.text
     assert text, "empty transcript"
     print(f"{path} → {time.perf_counter() - t0:.2f}s: {text!r}")
+    print(f"word timings: {heard.words[:5] if heard.words else 'none from this model'}")
 
 
 def cli_once(seconds: float) -> None:
@@ -1364,13 +1565,252 @@ def cli_once(seconds: float) -> None:
     with stream:
         print(f"recording {seconds}s — speak now…")
         time.sleep(seconds)
-    audio = np.concatenate(blocks).reshape(-1)
-    CAPTURE_DIR.mkdir(exist_ok=True)
-    wav_path = CAPTURE_DIR / f"once-{time.strftime('%Y%m%d-%H%M%S')}.wav"
-    sf.write(wav_path, audio, SAMPLE_RATE)
+    recorded = sum(len(block) for block in blocks) / RECORD_RATE
+    wav_path = clip_path("once-")
+    save_wav(wav_path, blocks)
     t0 = time.perf_counter()
-    text = transcribe(model, wav_path)
-    print(f"{len(audio) / SAMPLE_RATE:.2f}s audio → {time.perf_counter() - t0:.2f}s: {text!r}")
+    text = transcribe(model, model_audio(blocks)).text
+    print(f"{recorded:.2f}s audio → {time.perf_counter() - t0:.2f}s: {text!r}")
+
+
+def check_audio() -> None:
+    """48kHz capture, the 16kHz copy the models get, and clip files that never overwrite."""
+    assert block_levels(np.zeros((4800, 1), "int16")) == (0.0, 0.0)
+    assert block_levels(np.full((4800, 1), -32768, "int16")) == (1.0, 1.0)
+
+    def tone(hz: int) -> np.ndarray:
+        t = np.arange(RECORD_RATE) / RECORD_RATE
+        return (np.sin(2 * np.pi * hz * t) * 16000).astype("int16")
+
+    def down(x: np.ndarray, size: int) -> np.ndarray:
+        d = Downsampler()
+        return np.concatenate([d.push(x[i:i + size]) for i in range(0, len(x), size)])
+
+    speech = down(tone(1000), 4800)
+    assert len(speech) == SAMPLE_RATE and speech.dtype == np.float32
+    assert abs(np.abs(speech[500:]).max() - 16000 / 32768) < 0.01          # passes speech
+    assert np.abs(down(tone(9000), 4800)[500:]).max() < 0.001              # no aliasing
+    assert np.allclose(speech, down(tone(1000), RECORD_RATE), atol=1e-5)   # no block seams
+    assert len(Downsampler().push(np.zeros(4801, "int16"))) == 1601        # odd tail is padded
+
+    blocks = [tone(1000)[i:i + 4800].reshape(-1, 1) for i in range(0, RECORD_RATE, 4800)]
+    audio = model_audio(blocks)
+    assert audio.shape == (SAMPLE_RATE,) and not blocks, "the 48kHz copy must be released"
+    assert "scipy.signal" not in sys.modules, "costs ~50MB resident"
+
+    CAPTURE_LOG.write_text("")
+    first = clip_path()
+    save_wav(first, [np.zeros((4800, 1), "int16")] * 2)
+    info = sf.info(first)
+    assert (info.samplerate, info.subtype, info.channels, info.frames) == (48000, "PCM_16", 1, 9600)
+    try:
+        save_wav(first, [np.zeros((4800, 1), "int16")])
+        raise SystemExit("save_wav overwrote a clip")
+    except (OSError, sf.LibsndfileError):
+        pass
+    # A name must stay taken after its file has been synced and deleted: the log still has it.
+    CAPTURE_LOG.write_text("".join(
+        json.dumps({"wav": time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() + s)) + ".wav"})
+        + "\n" for s in range(-1, 3)))
+    assert clip_path().stem.endswith("-2")
+    CAPTURE_LOG.write_text("")
+
+
+def check_transcript() -> None:
+    """Word timings come from Parakeet's tokens, which mark a new word with a leading space."""
+    def tok(text: str, start: float, end: float) -> SimpleNamespace:
+        return SimpleNamespace(text=text, start=start, end=end)
+
+    result = SimpleNamespace(sentences=[SimpleNamespace(tokens=[
+        tok(" Qw", 0.0, 0.2), tok("en", 0.2, 0.4), tok(" is", 0.9, 1.0), tok(".", 1.0, 1.1)])])
+    assert word_timings(result) == [["Qwen", 0.0, 0.4], ["is.", 0.9, 1.1]]
+    assert word_timings(SimpleNamespace(text="x")) is None
+    assert word_timings(SimpleNamespace(sentences=[])) is None
+
+
+def check_outcomes() -> None:
+    """Every recording leaves the right file and row, whatever goes wrong after the mic opens.
+
+    Runs the real Recorder and LiveSession against a fake mic, model and UI. Keystrokes and
+    paste are stubbed by the caller, so nothing is typed into a window.
+    """
+    noise = (np.random.default_rng(0).standard_normal((4800, 1)) * 3000).astype("int16")
+    ui = SimpleNamespace(**{n: lambda *a: None for n in ("icon", "show", "status", "hide")})
+    mics: list = []      # the callback of each opened stream, so the check can "speak"
+    apps = iter(f"app{n}" for n in range(99))
+
+    def open_fake(on_block) -> SimpleNamespace:
+        mics.append(on_block)
+        return SimpleNamespace(start=lambda: None, stop=lambda: None, close=lambda: None)
+
+    def rows() -> list[dict]:
+        out = [json.loads(line) for line in CAPTURE_LOG.read_text().splitlines()]
+        CAPTURE_LOG.write_text("")
+        return out
+
+    def speak(count: int) -> None:
+        for _ in range(count):
+            mics[-1](noise.copy())
+
+    CAPTURE_LOG.write_text("")
+    heard = Transcript("Qwen है", "gwen है", [["gwen", 0.0, 0.4]])
+    log_capture(Path("x.wav"), heard, 2.0, 0.5, "repo", "batch", "ok",
+                {"app": "Devin", "mic": "m", "mic_rate": 48000, "input_volume": 29})
+    row = rows()[0]
+    assert row.pop("timestamp")
+    assert row == {
+        "model": "repo", "mode": "batch", "wav": "x.wav", "text": "Qwen है",
+        "audio_seconds": 2.0, "latency_s": 0.5, "rtf": 0.25, "status": "ok",
+        "raw_text": "gwen है", "words": [["gwen", 0.0, 0.4]], "sample_rate": 48000,
+        "app": "Devin", "mic": "m", "mic_rate": 48000, "input_volume": 29}, row
+
+    # The mic query must never take a recording down with it.
+    query, sd.query_devices = sd.query_devices, lambda **k: 1 / 0
+    try:
+        context = recording_context("Devin")
+        assert (context["app"], context["mic"], context["mic_rate"]) == ("Devin", None, None)
+    finally:
+        sd.query_devices = query
+
+    real = {n: globals()[n] for n in ("open_input_stream", "recording_context", "transcribe")}
+    globals().update(open_input_stream=open_fake, recording_context=lambda app: {
+        "app": next(apps), "mic": None, "mic_rate": None, "input_volume": None})
+    try:
+        def fail(model, audio) -> Transcript:
+            raise RuntimeError("metal went away")
+
+        for stub, status in ((fail, "failed"), (lambda m, a: Transcript("", "", None), "empty"),
+                             (lambda m, a: Transcript("hi", "hi", None), "ok")):
+            globals()["transcribe"] = stub
+            recorder = Recorder(None, ui)
+            recorder.toggle()
+            speak(10)
+            recorder.toggle()
+            row, = rows()
+            assert (row["status"], row["audio_seconds"]) == (status, 1.0), row
+            assert sf.info(CAPTURE_DIR / row["wav"]).frames == RECORD_RATE
+
+        recorder.toggle()
+        speak(10)
+        before = len(list(CAPTURE_DIR.glob("*.wav")))
+        recorder.cancel()
+        row, = rows()
+        assert row["status"] == "cancelled" and row["wav"] is None, row
+        assert len(list(CAPTURE_DIR.glob("*.wav"))) == before, "esc means don't keep this"
+
+        # Clip B starts while clip A is still transcribing: each keeps its own context.
+        gate = threading.Event()
+        globals()["transcribe"] = lambda m, a: (gate.wait(5), Transcript("hi", "hi", None))[1]
+        recorder.toggle()
+        app_a = recorder.context["app"]
+        speak(10)
+        worker = threading.Thread(target=recorder.toggle)
+        worker.start()
+        while recorder.stream is not None:
+            time.sleep(0.01)
+        recorder.toggle()
+        app_b = recorder.context["app"]
+        speak(20)
+        gate.set()
+        worker.join()
+        recorder.toggle()
+        assert [(r["app"], r["audio_seconds"]) for r in rows()] == [(app_a, 1.0), (app_b, 2.0)]
+
+        class Live(LiveSession):
+            """The real session with raw blocks in place of the encoder."""
+            def _chunks(self, take):
+                while not take.stop.is_set():
+                    try:
+                        yield take.audio.get(timeout=0.02)
+                    except queue.Empty:
+                        pass
+
+        def live(decode) -> LiveSession:
+            return Live(SimpleNamespace(_decode_prompted_chunks=decode), ui)
+
+        # Restarting while the last clip is still finishing must not mix or lose either.
+        texts = iter(("first", "second"))
+
+        def slow(chunks):
+            for _ in chunks:
+                pass
+            time.sleep(0.3)
+            yield SimpleNamespace(text=next(texts))
+
+        session = live(slow)
+        session.toggle()
+        speak(30)
+        session.toggle()
+        time.sleep(0.1)
+        session.toggle()
+        speak(10)
+        session.toggle()
+        session.worker.join()
+        got = [(r["audio_seconds"], r["text"], r["status"]) for r in rows()]
+        assert got == [(3.0, "first", "ok"), (1.0, "second", "ok")], got
+
+        # The decoder dies mid-sentence: everything said until the stop is still saved.
+        def dies(chunks):
+            for _ in range(10):
+                next(chunks)
+            raise RuntimeError("decoder died")
+            yield
+
+        session = live(dies)
+        session.toggle()
+        speak(10)
+        time.sleep(0.2)
+        speak(20)
+        session.toggle()
+        session.worker.join()
+        row, = rows()
+        assert (row["status"], row["audio_seconds"]) == ("failed", 3.0), row
+
+        # Typing the last correction fails: the clip must survive that too.
+        def once(chunks):
+            yield SimpleNamespace(text="nimoton")
+            for _ in chunks:
+                pass
+
+        session = live(once)
+        emit, calls = session._emit, []
+
+        def flaky(take, text: str) -> None:
+            calls.append(text)
+            if len(calls) > 1:
+                raise RuntimeError("no accessibility")
+            emit(take, text)
+
+        session._emit = flaky
+        session.toggle()
+        speak(10)
+        session.toggle()
+        session.worker.join()
+        row, = rows()
+        assert len(calls) == 2 and row["audio_seconds"] == 1.0, row
+    finally:
+        globals().update(real)
+
+
+def check_recording() -> None:
+    """Run the recording checks in a temporary folder, with typing and paste disabled."""
+    names = ("CAPTURE_DIR", "CAPTURE_LOG", "HOLD_SECONDS", "paste", "type_text", "press_backspace")
+    real = {n: globals()[n] for n in names}
+    untouched = CAPTURE_LOG.read_bytes() if CAPTURE_LOG.exists() else None
+    with tempfile.TemporaryDirectory() as folder:
+        def nothing(*args, **kwargs) -> None:
+            pass
+
+        globals().update(CAPTURE_DIR=Path(folder), CAPTURE_LOG=Path(folder) / "log.jsonl",
+                         HOLD_SECONDS=0, paste=nothing, type_text=nothing, press_backspace=nothing)
+        try:
+            check_audio()
+            check_transcript()
+            check_outcomes()
+        finally:
+            globals().update(real)
+    after = CAPTURE_LOG.read_bytes() if CAPTURE_LOG.exists() else None
+    assert after == untouched, "the checks wrote to the real capture log"
 
 
 def cli_check() -> None:
@@ -1447,6 +1887,7 @@ def cli_check() -> None:
         assert load_choice() == DEFAULT_MODEL, "a stale choice must fall back"
     finally:
         MODEL_FILE.write_text(saved) if saved is not None else MODEL_FILE.unlink(missing_ok=True)
+    check_recording()
     print(f"checks passed: quiet={quiet!r} speech={loud!r} silence-gate ok "
           f"| vocab {len(terms)} terms, {len(aliases)} aliases | diff+live ok")
 
