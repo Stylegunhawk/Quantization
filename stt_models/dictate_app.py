@@ -101,6 +101,8 @@ from Quartz import (
     kCGSessionEventTap,
 )
 
+import sync_captures
+
 # ---- CONFIG ---------------------------------------------------------------
 LOCK_PATH = Path("/tmp/dictate.lock")
 HERE = Path(__file__).parent
@@ -213,6 +215,7 @@ ENGINE = None        # owns the loaded model; the hotkey's target
 RECORDER = None      # what esc cancels — the Engine, which forwards to the live session
 VOCAB_EDITOR = None
 _LOCK = _DELEGATE = _HOTKEY = None
+SYNC = {"running": False, "failed": False}   # this launch's cloud sync, shown in the menu
 
 
 def load_choice() -> str:
@@ -495,8 +498,10 @@ def word_timings(result: object) -> list[list] | None:
 
 
 def transcribe(model, audio: Path | mx.array) -> Transcript:
-    """One clip in, text out. Takes a file, or 16kHz samples from model_audio(). Same call path as run_qwen3_asr_mlx.py, so the benchmark
-    numbers in docs/RESULTS.md describe this app's latency directly.
+    """One clip in, text out. Takes a file, or 16kHz samples from model_audio().
+
+    Same call path as run_qwen3_asr_mlx.py, so the benchmark numbers in docs/RESULTS.md
+    describe this app's latency directly.
 
     The vocabulary is applied twice over: as Qwen3-ASR's `system_prompt`, which biases
     decoding itself, and as a text fix afterwards for what that missed. Measured on
@@ -616,7 +621,66 @@ def log_capture(wav_path: Path | None, transcript: Transcript, seconds: float, l
         f.write(json.dumps(row) + "\n")
 
 
+def sync_title(count: int, size: int, configured: bool, running: bool, failed: bool,
+               last: str | None) -> str:
+    """What the sync menu item says. Also its only status display, so failures show here."""
+    clips = f"{count} clip{'' if count == 1 else 's'}"
+    if not configured:
+        return "Sync: not set up"
+    if running:
+        return f"Syncing {clips}…"
+    if failed:
+        return f"Sync failed: {clips} kept on this Mac"
+    if count:
+        return f"Sync {clips} to cloud ({max(1, round(size / 1e6))} MB)"
+    return "All clips synced" + (f" · last {last}" if last else "")
+
+
+def current_sync_title() -> str:
+    """sync_title for right now. Reads only file headers and the log, so it's quick enough
+    to run each time the menu opens."""
+    clips = sync_captures.pending(CAPTURE_DIR, CAPTURE_LOG, time.time())
+    try:
+        when = json.loads(sync_captures.STATE_FILE.read_text())["last_synced"]
+        last = time.strftime("%-d %b %H:%M", time.localtime(when))
+    except (OSError, ValueError, KeyError):
+        last = None
+    size = sum(wav.stat().st_size for wav, _ in clips if wav.exists())
+    return sync_title(len(clips), size, sync_captures.BUCKET_FILE.exists(), SYNC["running"],
+                      SYNC["failed"], last)
+
+
+def run_sync() -> None:
+    """Run the sync and record how it went. A separate process, so its memory is returned
+    afterwards and it can't hold up the hotkey. The caller sets SYNC["running"]."""
+    failed = True
+    try:
+        done = subprocess.run([sys.executable, str(HERE / "sync_captures.py")],
+                              capture_output=True, text=True, errors="replace", timeout=1800)
+        print(f"sync: {done.stdout.strip()} {done.stderr.strip()[-2000:]}")
+        summary = json.loads(done.stdout.strip().splitlines()[-1])
+        failed = done.returncode != 0 or summary["error"] is not None
+    except Exception as exc:
+        print(f"sync failed: {exc!r}")
+    finally:
+        SYNC.update(running=False, failed=failed)
+
+
 class MenuTarget(NSObject):
+    sync_item = None
+
+    def menuNeedsUpdate_(self, menu) -> None:
+        try:
+            self.sync_item.setTitle_(current_sync_title())
+        except Exception as exc:      # the menu must still open
+            print(f"could not count clips to sync: {exc!r}")
+
+    def sync_(self, sender) -> None:
+        if SYNC["running"] or not sync_captures.BUCKET_FILE.exists():
+            return
+        SYNC["running"] = True        # on the main thread, so a double click can't start two
+        threading.Thread(target=run_sync, daemon=True).start()
+
     def quit_(self, sender) -> None:
         NSApplication.sharedApplication().terminate_(None)
 
@@ -808,10 +872,14 @@ class Ui:
         menu.addItem_(models)
         menu.addItem_(NSMenuItem.separatorItem())
 
-        for title, action, key in (("Vocabulary…", "vocab:", ""), ("Quit Dictate", "quit:", "q")):
+        for title, action, key in (("Vocabulary…", "vocab:", ""), ("Sync", "sync:", ""),
+                                   ("Quit Dictate", "quit:", "q")):
             item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, key)
             item.setTarget_(self.menu_target)
             menu.addItem_(item)
+            if action == "sync:":
+                self.menu_target.sync_item = item
+        menu.setDelegate_(self.menu_target)   # refreshes the sync item each time it opens
         self.status_item.setMenu_(menu)
 
     def mark_model(self, name: str) -> None:
@@ -1453,6 +1521,7 @@ def load_and_warm(repo: str = REPO, mode: str = "batch"):
                 pass
         else:
             transcribe(model, WARMUP_AUDIO)
+        mx.clear_cache()   # don't hold the warm-up's buffers until the first dictation
     print(f"loaded {repo} ({mode}) in {time.perf_counter() - t0:.1f}s")
     return model
 
@@ -1608,6 +1677,7 @@ def check_audio() -> None:
         raise SystemExit("save_wav overwrote a clip")
     except (OSError, sf.LibsndfileError):
         pass
+    first.unlink()
     # A name must stay taken after its file has been synced and deleted: the log still has it.
     CAPTURE_LOG.write_text("".join(
         json.dumps({"wav": time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() + s)) + ".wav"})
@@ -1731,10 +1801,15 @@ def check_outcomes() -> None:
         # Restarting while the last clip is still finishing must not mix or lose either.
         texts = iter(("first", "second"))
 
+        decoding, most = [0], [0]
+
         def slow(chunks):
+            decoding[0] += 1
+            most[0] = max(most[0], decoding[0])
             for _ in chunks:
                 pass
             time.sleep(0.3)
+            decoding[0] -= 1
             yield SimpleNamespace(text=next(texts))
 
         session = live(slow)
@@ -1748,6 +1823,7 @@ def check_outcomes() -> None:
         session.worker.join()
         got = [(r["audio_seconds"], r["text"], r["status"]) for r in rows()]
         assert got == [(3.0, "first", "ok"), (1.0, "second", "ok")], got
+        assert most[0] == 1, "two decoders ran on one model"
 
         # The decoder dies mid-sentence: everything said until the stop is still saved.
         def dies(chunks):
@@ -1792,6 +1868,33 @@ def check_outcomes() -> None:
         globals().update(real)
 
 
+def check_sync_menu() -> None:
+    """Every state the sync item can show, and every way a sync can end."""
+    def title(count: int = 0, size: int = 0, configured: bool = True, running: bool = False,
+              failed: bool = False, last: str | None = None) -> str:
+        return sync_title(count, size, configured, running, failed, last)
+
+    assert title(12, 23_000_000) == "Sync 12 clips to cloud (23 MB)"
+    assert title(1, 1000) == "Sync 1 clip to cloud (1 MB)"
+    assert title(12, 1, configured=False, running=True) == "Sync: not set up"
+    assert title(12, 1, running=True, failed=True) == "Syncing 12 clips…"
+    assert title(12, 1, failed=True) == "Sync failed: 12 clips kept on this Mac"
+    assert title(last="22 Dec 18:40") == "All clips synced · last 22 Dec 18:40"
+    assert title() == "All clips synced"
+
+    real = subprocess.run
+    try:
+        for code, out, failed in ((0, 'noise\n{"error": null}\n', False), (1, '{"error": "x"}', True),
+                                  (0, "", True), (0, "not json", True)):
+            subprocess.run = lambda *a, **k: SimpleNamespace(returncode=code, stdout=out, stderr="")
+            SYNC["running"] = True
+            run_sync()
+            assert SYNC == {"running": False, "failed": failed}, (code, out, SYNC)
+    finally:
+        subprocess.run = real
+        SYNC.update(running=False, failed=False)
+
+
 def check_recording() -> None:
     """Run the recording checks in a temporary folder, with typing and paste disabled."""
     names = ("CAPTURE_DIR", "CAPTURE_LOG", "HOLD_SECONDS", "paste", "type_text", "press_backspace")
@@ -1807,6 +1910,7 @@ def check_recording() -> None:
             check_audio()
             check_transcript()
             check_outcomes()
+            check_sync_menu()
         finally:
             globals().update(real)
     after = CAPTURE_LOG.read_bytes() if CAPTURE_LOG.exists() else None

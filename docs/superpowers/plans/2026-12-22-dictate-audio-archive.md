@@ -145,7 +145,7 @@ assert word_timings(NS(sentences=[])) is None
 - CLI: no arguments syncs; `--setup NAME` creates the private bucket and writes `sync_bucket.txt`; `--dry-run` lists what would upload; `--include-old` also takes the pre-2026-12-22 16 kHz clips (D-8); `--check` runs the tests
 - `huggingface_hub` and `hf_xet` are imported inside functions, so Dictate can import `pending` cheaply
 
-- [ ] **Step 1: Write `--check` with a fake API** that stores files in a dict and can be told to fail, corrupt a file, drop a file or report itself public. Assert:
+- [x] **Step 1: Write `--check` with a fake API** that stores files in a dict and can be told to fail, corrupt a file, drop a file or report itself public. Assert:
   - Two different clips with the same filename, synced one after the other: both remain in the bucket.
   - Success: the WAV and JSON are stored under `2026-12/` as `<clip>-<hash8>`, the local WAV is gone and the log file is byte-identical.
   - Upload raises on the second batch of 25 clips: 20 local WAVs gone, 5 kept, `error` set. A second run clears the rest.
@@ -154,12 +154,12 @@ assert word_timings(NS(sentences=[])) is None
   - `pending` skips a 16 kHz WAV, a `once-*` WAV and a log-less WAV from 1 minute ago; it includes a log-less one from 20 minutes ago with row `{"wav": name, "status": "unlogged"}`.
   - `--include-old`: 16 kHz clips, including log-less and `once-*` ones, go to `legacy/` with a manifest entry each. The manifest is confirmed in the bucket before any of them is deleted locally.
   - A half-written last log line is ignored rather than raising.
-- [ ] **Step 2:** Run `.venv/bin/python sync_captures.py --check`. Expected: failure.
-- [ ] **Step 3: Implement.** Use `api.bucket_info(bucket).private`, `api.batch_bucket_files(bucket, add=[...])`, `api.get_bucket_paths_info(bucket, paths)` and `hf_xet.hash_files([path])[0].hash`. The month comes from the filename's timestamp (with or without the `live-` prefix), falling back to the file's modified time. `main` takes a non-blocking `fcntl` lock, calls `os.nice(10)`, writes `sync_state.json` (`last_synced`, `uploaded`) on success, and prints the summary as its last line. Exit 1 if `error` is set.
-- [ ] **Step 4:** Run `--check`. Expected: `sync checks passed`.
-- [ ] **Step 5: Live test. Approved by the user 2026-12-22; the bucket must be private.** Run `--setup`, then sync one generated 48 kHz tone, not a voice clip, from a temporary directory. Expected: the hash matches and the temporary WAV is deleted. If Hugging Face's hash and the local hash are not comparable, stop and report. Do not weaken the check. Then remove the test file from the bucket.
+- [x] **Step 2:** Run `.venv/bin/python sync_captures.py --check`. Expected: failure.
+- [x] **Step 3: Implement.** Use `api.bucket_info(bucket).private`, `api.batch_bucket_files(bucket, add=[...])`, `api.get_bucket_paths_info(bucket, paths)` and `hf_xet.hash_files([path])[0].hash`. The month comes from the filename's timestamp (with or without the `live-` prefix), falling back to the file's modified time. `main` takes a non-blocking `fcntl` lock, calls `os.nice(10)`, writes `sync_state.json` (`last_synced`, `uploaded`) on success, and prints the summary as its last line. Exit 1 if `error` is set.
+- [x] **Step 4:** Run `--check`. Expected: `sync checks passed`.
+- [x] **Step 5: Live test. Approved by the user 2026-12-22; the bucket must be private.** Run `--setup`, then sync one generated 48 kHz tone, not a voice clip, from a temporary directory. Expected: the hash matches and the temporary WAV is deleted. If Hugging Face's hash and the local hash are not comparable, stop and report. Do not weaken the check. Then remove the test file from the bucket. **Result 2026-12-22:** hashes matched, a downloaded copy was byte-identical, local file deleted, bucket emptied; 2.9 s, 86 MB peak in the sync process.
 - [ ] **Step 5b: Old clips.** After the reviewer has passed this batch, run `--include-old --dry-run`, check it lists exactly the 76 clips, then run it for real. Confirm the bucket count and that only verified local files are gone.
-- [ ] **Step 6:** Show the diff.
+- [x] **Step 6:** Show the diff.
 
 ### Task 5: Menu item
 
@@ -169,11 +169,11 @@ assert word_timings(NS(sentences=[])) is None
 - Consumes: `sync_captures.pending`, the CLI's final JSON line, `sync_state.json`
 - Produces: `sync_title(count: int, size: int, configured: bool, running: bool, failed: bool, last: str | None) -> str`
 
-- [ ] **Step 1: Failing checks** for each title in the spec, with singular `Sync 1 clip to cloud (1 MB)`. Priority: not set up, running, failed, pending, all synced.
-- [ ] **Step 2:** Run `--check`. Expected: `NameError`.
-- [ ] **Step 3: Implement.** Add the item between Vocabulary and Quit. Make `MenuTarget` the menu's delegate and set the title in `menuNeedsUpdate_`. `sync_` starts one daemon thread that runs `[sys.executable, str(HERE / "sync_captures.py")]` with a 30-minute timeout, and ignores clicks while one is running or when sync isn't set up. Log stdout and stderr with `print`. Any non-zero exit, timeout or unreadable summary counts as failed.
-- [ ] **Step 4:** Run `--check`. Expected: `checks passed`.
-- [ ] **Step 5:** Show the diff.
+- [x] **Step 1: Failing checks** for each title in the spec, with singular `Sync 1 clip to cloud (1 MB)`. Priority: not set up, running, failed, pending, all synced.
+- [x] **Step 2:** Run `--check`. Expected: `NameError`.
+- [x] **Step 3: Implement.** Add the item between Vocabulary and Quit. Make `MenuTarget` the menu's delegate and set the title in `menuNeedsUpdate_`. `sync_` starts one daemon thread that runs `[sys.executable, str(HERE / "sync_captures.py")]` with a 30-minute timeout, and ignores clicks while one is running or when sync isn't set up. Log stdout and stderr with `print`. Any non-zero exit, timeout or unreadable summary counts as failed.
+- [x] **Step 4:** Run `--check`. Expected: `checks passed`.
+- [x] **Step 5:** Show the diff.
 
 ### Task 6: Measure, decide on cache clearing, document
 

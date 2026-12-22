@@ -10,3 +10,8 @@ model.txt
 vocab.txt
 model.txt.tmp
 vocab.txt.tmp
+
+# Cloud sync: the bucket id contains an account name, and the rest is per-machine state.
+sync_bucket.txt
+sync_state.json
+sync.lock

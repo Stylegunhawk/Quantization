@@ -93,7 +93,7 @@ returned when it exits, and it can't stall the hotkey. It also works from a term
 5. Ask the bucket for each file's content hash and compare it with the local hash. Delete the local WAV only if both files are present and the WAV's hash matches.
 6. Print one JSON summary line; exit non-zero if anything failed.
 
-**Old clips (D-8):** `--include-old` also selects the 16 kHz clips. They go to `legacy/`, through the same verify-then-delete path, with `legacy/manifest.json` listing each clip's name, date, length, sample rate, model and transcript. The menu never uses this option.
+**Old clips (D-8):** `--include-old` also selects the 16 kHz clips. They go to `legacy/`, through the same verify-then-delete path, with `legacy/manifest-<hash8>.json`, uploaded and confirmed first, listing each clip's name, date, length, sample rate, model and transcript. The menu never uses this option.
 
 `captures.jsonl` is never deleted. An interrupted sync is safe to run again.
 
