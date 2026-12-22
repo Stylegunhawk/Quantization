@@ -112,7 +112,7 @@ The title is worked out when the menu opens. Other states: `Sync: not set up`, `
 | | Today | Requirement |
 |---|---|---|
 | Parakeet footprint after dictating | 3249 MB measured | No higher |
-| Audio buffer, 10-minute maximum clip | 38 MB, about 77 MB while saving | At most 60 MB while recording and while transcribing; about 96 MB briefly during conversion |
+| Audio buffer, 10-minute maximum clip | 38 MB, about 77 MB while saving | At most 60 MB while recording and while transcribing; about 96 MB briefly during conversion. **Missed 2026-12-22:** 60 MB recording, 136 MB transcribing, steady; the old code measured 191-227 MB and rising |
 | Audio buffer, typical 14 s clip | about 1 MB | about 1.3 MB |
 | CPU with the model idle | about 0% | Unchanged |
 | Downsampling | none | Under 1% of one core in live mode (prototype: 7 ms per 10 s of audio) |

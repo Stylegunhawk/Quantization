@@ -181,9 +181,9 @@ assert word_timings(NS(sentences=[])) is None
 
 - [x] **Step 1: Baseline.** One process, Parakeet: record footprint, MLX cache and median latency over five runs of one 14 s clip.
 - [x] **Step 2: Same process, with `mx.clear_cache()` after each run.** Keep the change only if it saves at least 200 MB and adds no more than 0.15 s. If kept, call it at the end of `Recorder._finish` and `LiveSession._run`. **Kept, 2026-12-22:** four alternating runs of five clips. Footprint 4201 and 3164 MB without, 2860 and 2772 MB with; median latency 0.449 and 0.417 s without, 0.384 and 0.426 s with.
-- [ ] **Step 3: Check the limits.** Compare every row of the spec's resource table with a measurement. Measure the 10-minute buffer with generated audio and no model loaded.
-- [ ] **Step 4:** Run `dictate_app.py --models --swap` only for models already downloaded. Only Parakeet is today, so report the swap check as not run rather than downloading several GB.
-- [ ] **Step 5: Document.** README: what is saved, the log fields, sync setup, "after a sync the bucket is the only copy", and keep Voice Isolation off. RESULTS: the measurements. Correct outdated 16 kHz statements.
+- [x] **Step 3: Check the limits.** Compare every row of the spec's resource table with a measurement. Measure the 10-minute buffer with generated audio and no model loaded.
+- [ ] **Step 4:** Run `dictate_app.py --models --swap` only for models already downloaded. Only Parakeet is today, so report the swap check as not run rather than downloading several GB. **Not run, 2026-12-22**, for that reason.
+- [x] **Step 5: Document.** README: what is saved, the log fields, sync setup, "after a sync the bucket is the only copy", and keep Voice Isolation off. RESULTS: the measurements. Correct outdated 16 kHz statements.
 - [ ] **Step 6: User test, by hand:** dictate in Claude's terminal and in Devin; press Esc once; try live mode if the model is downloaded; sync; confirm the clips appear in the bucket and the local WAVs are gone.
 - [ ] **Step 7:** Show the full diff and hand over for the whole-change review.
 

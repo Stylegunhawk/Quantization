@@ -855,6 +855,30 @@ the model default, at half the compute. The app has not been changed: only
 the speaker knows what was said, and this is the same missing-ground-truth
 gap that has blocked this question from the beginning.
 
+## 48kHz capture and idle memory, 2026-12-22
+
+Measured with Parakeet on the 8GB M1, after Dictate began saving 48kHz audio.
+
+| | before | after |
+|---|---|---|
+| Footprint after warm-up | 2997MB | **2771MB** |
+| Footprint after dictating | 3164-4201MB | **2772-2860MB** |
+| MLX cache held between clips | 391-1428MB | 0MB |
+| Median latency, 14s clip | 0.417-0.449s | 0.384-0.426s |
+| Audio memory, 10-minute clip, while transcribing | 191-227MB, rising per clip | 136MB, steady |
+| Model process CPU while idle (menu bar app not included) | 0.01% | 0.013% |
+
+- **The saving is `mx.clear_cache()` after each clip and after warm-up.** Four alternating runs of
+  five clips; clearing was no slower.
+- **Recognition did not change:** the same recording at 48kHz (through `model_audio`) and at 16kHz
+  gave 92 of 92 identical words.
+- **`mlx_audio` could resample the 48kHz file itself, but imports `scipy.signal` to do it:** about
+  50MB resident and 0.1s per 14s clip. A 97-tap numpy filter costs 0.067% of one core live.
+- **Missed target:** the design asked for at most 60MB of audio memory for a 10-minute clip.
+  Recording takes 60MB, transcribing 136MB. It is still below the old code and does not grow.
+- **Not run:** `--models --swap`, because only Parakeet is downloaded; and live mode on the real
+  model, for the same reason. Live mode was checked with a stand-in decoder.
+
 ## Corrections to the previous version of this document
 
 | Previous claim | Status |

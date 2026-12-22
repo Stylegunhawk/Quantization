@@ -273,7 +273,44 @@ The same location constraint as Kokoro Speak applies: don't keep the repo in
 `~/Documents`, `~/Desktop` or `~/Downloads`, or macOS's sandbox blocks the venv
 when launched outside a terminal (see `../tts_models/docs/kokoro_speak_app_guide.md`).
 
-Every utterance is saved to `captures/` with its transcript in `captures.jsonl`
-(both gitignored — it's your voice). That is deliberate: you know what you said, so
-normal use accumulates the labelled set needed for the real WER number
-`docs/RESULTS.md` currently lacks.
+### What gets saved
+
+Every dictation is saved to `captures/` as a 48kHz, 16-bit mono WAV, with one row in
+`captures.jsonl`. Both are gitignored: it's your voice, and this repo is public. The speech
+model gets its own 16kHz copy, so saving better audio doesn't change recognition. 48kHz is the
+Mac mic's own rate and converts cleanly to the 24kHz or 16kHz that training usually wants.
+
+| field | meaning |
+|---|---|
+| `status` | `ok`, `empty` (nothing recognised), `failed` (transcription broke, audio kept) or `cancelled` (esc, no audio kept) |
+| `text`, `raw_text` | transcript after and before vocabulary fixes; `raw_text` is null in live mode |
+| `words` | `[word, start, end]` in seconds, from Parakeet only |
+| `mic`, `mic_rate`, `input_volume` | recording conditions. Compare loudness or pitch only between clips with the same mic |
+| `app` | the app you were dictating into, never its window title |
+
+Rows from before 2026-12-22 lack these fields, and their clips are 16kHz.
+
+- **Transcripts are the model's guesses.** Check them before training on them.
+- **Keep Voice Isolation off** (Control Center → Mic Mode) for clips you may use for voice
+  cloning. Dictate can't detect it, and it removes part of what makes a voice yours.
+- Silent clips, and clips under 0.3s, are not saved.
+
+### Syncing to the cloud (menu bar → Sync)
+
+Moves finished clips to a **private** Hugging Face bucket and frees the disk space. Set it up once,
+after `hf auth login`:
+
+    ./.venv/bin/python sync_captures.py --setup dictate-captures
+
+Then use **Sync N clips to cloud** in the menu, or run `sync_captures.py` from a terminal
+(`--dry-run` to preview). Each clip is stored as `YYYY-MM/<clip>-<hash>.wav` with a `.json` of its
+log row. Its local WAV is deleted only once the bucket reports a file with the same content hash;
+anything unconfirmed stays, and the next sync retries it. `captures.jsonl` always stays here.
+
+**After a sync the bucket holds the only copy, and buckets keep no old versions.** Deleting a
+file there is permanent. To get clips back:
+
+    hf buckets sync hf://buckets/<you>/dictate-captures ./my-clips
+
+The sync refuses to upload to a public bucket. The bucket's id is in `sync_bucket.txt`, which is
+gitignored because it contains your account name.

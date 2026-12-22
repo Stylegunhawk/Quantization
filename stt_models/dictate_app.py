@@ -15,8 +15,8 @@ Models:     .venv/bin/python dictate_app.py --models [--swap]
 Mic test:   .venv/bin/python dictate_app.py --once 5
 Key debug:  .venv/bin/python dictate_app.py --keys
 
-Every utterance is written to captures/ with its transcript appended to captures.jsonl —
-you know what you said, so daily use accumulates the labelled set needed for a real WER
+Every utterance is written to captures/ at 48kHz with its transcript appended to
+captures.jsonl; menu bar → Sync moves the audio to a private bucket (sync_captures.py). You know what you said, so daily use accumulates the labelled set needed for a real WER
 number, which docs/RESULTS.md currently lacks. Everything tunable is in the CONFIG block.
 """
 
