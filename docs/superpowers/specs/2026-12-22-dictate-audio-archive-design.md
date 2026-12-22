@@ -133,6 +133,7 @@ no more than 0.15 s to a typical clip.
 
 ## Risks
 
+- The everyday check compares the hash the bucket registered with the local file's hash. It proves the right content was registered, not that the stored bytes were read back. The 76 old clips were also downloaded and compared: 76 of 76 byte-identical, 2026-12-22.
 - After a sync the bucket holds the only copy, and buckets keep no old versions. Deleting there is permanent.
 - Dictated prompts may contain client details. "Private" means other users can't see them, not that they are encrypted from the host.
 - Transcripts are the model's guesses. Check them before using them as cloning or training data.

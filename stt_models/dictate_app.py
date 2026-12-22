@@ -16,7 +16,8 @@ Mic test:   .venv/bin/python dictate_app.py --once 5
 Key debug:  .venv/bin/python dictate_app.py --keys
 
 Every utterance is written to captures/ at 48kHz with its transcript appended to
-captures.jsonl; menu bar → Sync moves the audio to a private bucket (sync_captures.py). You know what you said, so daily use accumulates the labelled set needed for a real WER
+captures.jsonl; menu bar → Sync moves the audio to a private bucket (sync_captures.py).
+You know what you said, so daily use accumulates the labelled set needed for a real WER
 number, which docs/RESULTS.md currently lacks. Everything tunable is in the CONFIG block.
 """
 
@@ -505,7 +506,7 @@ def transcribe(model, audio: Path | mx.array) -> Transcript:
 
     The vocabulary is applied twice over: as Qwen3-ASR's `system_prompt`, which biases
     decoding itself, and as a text fix afterwards for what that missed. Measured on
-    captures/20260817-111314.wav, biasing alone turned "NemoTone" into "Nemotron" for
+    20260817-111314.wav (now in the bucket's legacy/), biasing alone turned "NemoTone" into "Nemotron" for
     +0.01s; on the next clip it did not, which is why the second pass exists.
     """
     terms, aliases = load_vocab()
@@ -629,7 +630,7 @@ def sync_title(count: int, size: int, configured: bool, running: bool, failed: b
         return "Sync: not set up"
     if running:
         return f"Syncing {clips}…"
-    if failed:
+    if failed and count:
         return f"Sync failed: {clips} kept on this Mac"
     if count:
         return f"Sync {clips} to cloud ({max(1, round(size / 1e6))} MB)"
@@ -1881,6 +1882,7 @@ def check_sync_menu() -> None:
     assert title(12, 1, failed=True) == "Sync failed: 12 clips kept on this Mac"
     assert title(last="22 Dec 18:40") == "All clips synced · last 22 Dec 18:40"
     assert title() == "All clips synced"
+    assert title(0, failed=True) == "All clips synced", "a later terminal sync cleared them"
 
     real = subprocess.run
     try:

@@ -288,7 +288,8 @@ Mac mic's own rate and converts cleanly to the 24kHz or 16kHz that training usua
 | `mic`, `mic_rate`, `input_volume` | recording conditions. Compare loudness or pitch only between clips with the same mic |
 | `app` | the app you were dictating into, never its window title |
 
-Rows from before 2026-12-22 lack these fields, and their clips are 16kHz.
+Rows from before 2026-12-22 lack these fields. Their clips are 16kHz and now live in the bucket's
+`legacy/` folder, so older `captures/…` paths in these docs refer to files there.
 
 - **Transcripts are the model's guesses.** Check them before training on them.
 - **Keep Voice Isolation off** (Control Center → Mic Mode) for clips you may use for voice
