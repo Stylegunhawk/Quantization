@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,6 +127,7 @@ RECORD_RATE = 48000
 LANGUAGE = "en"
 MAX_TOKENS_PER_SECOND = 20   # fastest real clip: 13 (Hindi); English is 3-4
 MAX_SECONDS = 600            # auto-stop, so a forgotten hotkey can't record all afternoon
+RELEASE_SECONDS = 60         # how long a model switch waits for the clip still being worked on
 MIN_SECONDS = 0.3            # shorter than this is a double-tap, not speech
 AUTO_PASTE = True            # False leaves the text on the clipboard for you to paste
 ICON_IDLE, ICON_RECORDING, ICON_BUSY = "🎙", "🔴", "⏳"
@@ -997,7 +999,11 @@ class Recorder:
     def __init__(self, model, ui: Ui, repo: str = REPO) -> None:
         self.model, self.ui, self.repo = model, ui, repo
         self.lock = threading.Lock()
+        self.idle = threading.Condition(self.lock)
+        self.finishing = 0      # clips stopped but still being transcribed; they need the model
+        self.closed = False
         self.stream = None
+        self.timer = None
         self.blocks: list[np.ndarray] = []
         self.session = 0   # so an old auto-stop timer can't cut a later recording short
         self.started = 0.0
@@ -1009,21 +1015,40 @@ class Recorder:
     def toggle(self) -> None:
         with self.lock:
             if self.stream is None:
-                self._start()
+                if not self.closed:
+                    self._start()
                 return
             # Taken together under the lock: the next clip can start while this one is still
             # being transcribed, and must not swap its app and mic into this clip's row.
             blocks, self.blocks = self.blocks, []
             context = self.context
             stream, self.stream = self.stream, None
-        stream.stop()
-        stream.close()
-        self._finish(blocks, context)
+            self.timer.cancel()
+            self.finishing += 1
+        try:
+            stream.stop()
+            stream.close()
+            self._finish(blocks, context)
+        finally:
+            with self.idle:
+                self.finishing -= 1
+                self.idle.notify_all()
 
     def close(self) -> None:
-        """Stop and release. Batch transcription happens on a worker too, but it holds only the
-        clip once started, so cancelling before a swap is enough."""
+        """Stop, let a clip still being transcribed finish, then let go of the model.
+
+        Dropped here rather than left to whoever drops this object: the meter thread, the
+        auto-stop timer and a transcription each hold the recorder, and through it the model.
+        Raises TimeoutError, still usable, if a clip is not done in RELEASE_SECONDS.
+        """
+        with self.lock:
+            self.closed = True
         self.cancel()
+        with self.idle:
+            if not self.idle.wait_for(lambda: not self.finishing, RELEASE_SECONDS):
+                self.closed = False
+                raise TimeoutError("the last clip is still being transcribed")
+            self.model = None
 
     def _on_block(self, block: np.ndarray) -> None:
         """Audio callback. Keep it to arithmetic: this runs on PortAudio's realtime thread,
@@ -1045,18 +1070,18 @@ class Recorder:
         # keypress reads as a hotkey that didn't work.
         self.ui.icon(ICON_RECORDING)
         self.ui.show(f"🔴 recording…   {HOTKEY_NAME} to stop")
+        # Auto-stop guard. A timer rather than a check inside the callback, so it fires even
+        # if the mic goes silent or the device disappears mid-recording. Daemon, or a pending
+        # timer keeps the process alive for MAX_SECONDS after you quit.
+        self.timer = threading.Timer(MAX_SECONDS, self._auto_stop, args=(self.session,))
+        self.timer.daemon = True
+        self.timer.start()
         self.stream = open_input_stream(self._on_block)
         self.stream.start()
         self.context = recording_context(
             str(self.target.localizedName()) if self.target is not None else None)
         print("recording…")
         threading.Thread(target=self._tick, args=(self.session,), daemon=True).start()
-        # Auto-stop guard. A timer rather than a check inside the callback, so it fires even
-        # if the mic goes silent or the device disappears mid-recording. Daemon, or a pending
-        # timer keeps the process alive for MAX_SECONDS after you quit.
-        timer = threading.Timer(MAX_SECONDS, self._auto_stop, args=(self.session,))
-        timer.daemon = True
-        timer.start()
 
     def _tick(self, session: int) -> None:
         """Repaint the meter at 10Hz until this recording ends.
@@ -1090,7 +1115,7 @@ class Recorder:
         """Throw away the recording in progress — esc, from the panel's KeyView.
 
         Only reachable while the panel has focus, which is exactly while recording. Bumping
-        the session is what stops the meter thread and orphans the auto-stop timer.
+        the session is what stops the meter thread.
         """
         with self.lock:
             if self.stream is None:
@@ -1098,6 +1123,7 @@ class Recorder:
             self.blocks = []
             context, seconds = self.context, time.perf_counter() - self.started
             stream, self.stream = self.stream, None
+            self.timer.cancel()
             self.session += 1
         stream.stop()
         stream.close()
@@ -1230,6 +1256,7 @@ class LiveSession:
     def __init__(self, model, ui: Ui, repo: str = LIVE_REPO) -> None:
         self.model, self.ui, self.repo = model, ui, repo
         self.lock = threading.Lock()
+        self.closed = False
         self.stream = None
         self.take: LiveTake | None = None
         self.worker = None
@@ -1237,7 +1264,8 @@ class LiveSession:
     def toggle(self) -> None:
         with self.lock:
             if self.stream is None:
-                self._start()
+                if not self.closed:
+                    self._start()
                 return
             take = self.take
             take.stopped_at = time.perf_counter()
@@ -1259,14 +1287,18 @@ class LiveSession:
 
     def close(self) -> None:
         """Stop and release the model. The worker owns a generator holding self.model, so the
-        swap has to wait for it to exit or the weights stay resident behind the new model."""
+        swap has to wait for it to exit or the weights stay resident behind the new model.
+        Raises TimeoutError, still usable, if it has not exited in RELEASE_SECONDS."""
+        with self.lock:
+            self.closed = True
         self.cancel()
         worker = self.worker
-        if worker is not None and worker.is_alive():
-            worker.join(timeout=3.0)
+        if worker is not None:
+            worker.join(timeout=RELEASE_SECONDS)
             if worker.is_alive():
-                print("live worker did not exit — its model may stay resident")
-        self.worker = None
+                self.closed = False
+                raise TimeoutError("the last recording is still being finished")
+        self.worker = self.model = None
 
     def _start(self) -> None:
         take = self.take = LiveTake()
@@ -1405,8 +1437,8 @@ class Engine:
             self.loading = True
         try:
             if self.session is not None:
-                # close(), not cancel(): this also waits for a live worker to exit, and that
-                # worker holds the model being replaced.
+                # close(), not cancel(): this also waits for the clip in progress, which needs the
+                # model being replaced. If it takes too long this raises, and we keep that model.
                 self.session.close()
             repo, mode = MODELS[name]
             self.ui.icon(ICON_BUSY)
@@ -1433,14 +1465,16 @@ class Engine:
             AppHelper.callAfter(self.ui.mark_model, self.name)
 
     def toggle(self) -> None:
-        if self.session is None:
+        session = self.session      # read once: a switch on another thread clears it
+        if session is None or self.loading:
             print("no model loaded" + (" yet — still loading" if self.loading else ""))
             return
-        self.session.toggle()
+        session.toggle()
 
     def cancel(self) -> None:
-        if self.session is not None:
-            self.session.cancel()
+        session = self.session
+        if session is not None:
+            session.cancel()
 
 
 def install_tap(on_key) -> object:
@@ -1923,6 +1957,164 @@ def check_outcomes() -> None:
         globals().update(real)
 
 
+def check_release() -> None:
+    """The old model is gone before the next one loads, whatever you were doing when you switched.
+
+    Runs the real Engine, Recorder and LiveSession on stand-in models. `load_and_warm` is where
+    a second model would arrive, so that is where the old one must already be dead.
+    """
+    class Model:
+        """Stands in for the weights; a weakref to it says whether anything still holds them."""
+        def _decode_prompted_chunks(self, chunks):
+            for _ in chunks:
+                pass
+            yield SimpleNamespace(text="live words")
+
+    class Live(LiveSession):
+        def _chunks(self, take):
+            while not take.stop.is_set():
+                time.sleep(0.01)
+                yield None
+
+    noise = (np.random.default_rng(0).standard_normal((4800, 1)) * 3000).astype("int16")
+    ui = SimpleNamespace(**{n: lambda *a: None for n in ("icon", "show", "status", "hide",
+                                                         "mark_model")})
+    mics: list = []
+    opened: list[SimpleNamespace] = []
+    gate = threading.Event()
+    held: list[str] = []         # scenarios where the old model was alive at the next load
+    current: list = [None]       # weakref to the loaded model
+    scenario = [""]
+
+    def open_fake(on_block) -> SimpleNamespace:
+        mics.append(on_block)
+        mic = SimpleNamespace(start=lambda: None, stop=lambda: None, running=True)
+        mic.close = lambda: setattr(mic, "running", False)
+        opened.append(mic)
+        return mic
+
+    def load(repo: str, mode: str) -> Model:
+        if current[0] is not None and current[0]() is not None:
+            held.append(scenario[0])
+        if repo == "broken":
+            raise RuntimeError("download failed")
+        model = Model()
+        current[0] = weakref.ref(model)
+        return model
+
+    def heard(model, audio) -> Transcript:
+        assert model is not None, "transcribing after the model was released"
+        gate.wait(5)
+        return Transcript("hi", "hi", None)
+
+    def rows() -> list[str]:
+        out = [json.loads(line)["status"] for line in CAPTURE_LOG.read_text().splitlines()]
+        CAPTURE_LOG.write_text("")
+        return out
+
+    def timers() -> int:
+        return sum(isinstance(t, threading.Timer) and not t.finished.is_set()
+                   for t in threading.enumerate())
+
+    def speak() -> None:
+        for _ in range(10):
+            mics[-1](noise.copy())
+
+    names = ("open_input_stream", "recording_context", "transcribe", "load_and_warm",
+             "save_choice", "MODELS", "LiveSession", "RELEASE_SECONDS")
+    real = {n: globals()[n] for n in names}
+    globals().update(
+        open_input_stream=open_fake, transcribe=heard, load_and_warm=load, LiveSession=Live,
+        recording_context=lambda app: {}, save_choice=lambda name: None,
+        MODELS={"a": ("a", "batch"), "b": ("b", "batch"), "live": ("live", "live"),
+                "broken": ("broken", "batch")})
+    before = timers()
+    try:
+        engine = Engine(ui)
+
+        def start(name: str, model: str = "a") -> None:
+            scenario[0] = name
+            CAPTURE_LOG.write_text("")
+            gate.set()
+            engine.switch(model)
+            assert engine.name == model, (name, engine.name)
+
+        start("after a finished recording")
+        engine.toggle(); speak(); engine.toggle()
+        assert timers() == before, "the auto-stop timer outlived its recording"
+        engine.switch("b")
+
+        start("after esc")
+        engine.toggle(); speak(); engine.cancel()
+        assert timers() == before, "the auto-stop timer outlived a cancelled recording"
+        engine.switch("b")
+
+        start("while recording")
+        engine.toggle(); speak()
+        engine.switch("b")
+        assert rows() == ["cancelled"] and not opened[-1].running
+
+        start("while transcribing")
+        engine.toggle(); speak()
+        gate.clear()
+        worker = threading.Thread(target=engine.toggle)
+        worker.start()
+        while engine.session.stream is not None:
+            time.sleep(0.01)
+        swap = threading.Thread(target=engine.switch, args=("b",))
+        swap.start()
+        time.sleep(0.1)
+        mic_count = len(opened)
+        engine.toggle()          # the hotkey during a switch must not open the mic
+        assert len(opened) == mic_count, "a recording started on a model being released"
+        gate.set()
+        swap.join(5); worker.join(5)
+        assert rows() == ["ok"] and engine.name == "b", "the clip in progress was lost"
+
+        start("clip still transcribing at the time limit")
+        engine.toggle(); speak()
+        gate.clear()
+        worker = threading.Thread(target=engine.toggle)
+        worker.start()
+        while engine.session.stream is not None:
+            time.sleep(0.01)
+        globals()["RELEASE_SECONDS"] = 0.05
+        engine.switch("b")
+        assert engine.name == "a" and current[0]() is not None, "gave up the working model"
+        globals()["RELEASE_SECONDS"] = real["RELEASE_SECONDS"]
+        gate.set(); worker.join(5)
+        rows()
+        engine.toggle(); speak(); engine.toggle()
+        assert rows() == ["ok"], "the old model must still work after a refused switch"
+
+        for name in ("live, after a finished recording", "live, while recording"):
+            start(name, "live")
+            engine.toggle(); speak()
+            if "finished" in name:
+                engine.toggle()
+            engine.switch("a")
+            assert rows() == ["ok"] and not opened[-1].running, name
+
+        start("a hotkey press that lands after the switch")
+        old = engine.session
+        engine.switch("b")
+        mic_count = len(opened)
+        old.toggle()
+        assert len(opened) == mic_count, "a released recorder opened the mic"
+
+        start("after a failed load")
+        engine.switch("broken")
+        assert engine.name is None and engine.session is None
+        engine.toggle(); engine.cancel()          # must not raise with nothing loaded
+        engine.switch("b")
+        assert engine.name == "b"
+
+        assert not held, f"two models in memory when switching: {held}"
+    finally:
+        gate.set()
+        globals().update(real)
+
+
 def check_sync_menu() -> None:
     """Every state the sync item can show, and every way a sync can end."""
     def title(count: int = 0, size: int = 0, configured: bool = True, running: bool = False,
@@ -1967,6 +2159,7 @@ def check_recording() -> None:
             check_transcript()
             check_invented()
             check_outcomes()
+            check_release()
             check_sync_menu()
         finally:
             globals().update(real)
