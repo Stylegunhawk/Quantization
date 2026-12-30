@@ -124,6 +124,7 @@ RECORD_RATE = 48000
 # of an empty room produced fluent Devanagari and Chinese, which auto-paste would have put
 # straight into whatever document was open. Set to None if you want auto-detection back.
 LANGUAGE = "en"
+MAX_TOKENS_PER_SECOND = 20   # fastest real clip: 13 (Hindi); English is 3-4
 MAX_SECONDS = 600            # auto-stop, so a forgotten hotkey can't record all afternoon
 MIN_SECONDS = 0.3            # shorter than this is a double-tap, not speech
 AUTO_PASTE = True            # False leaves the text on the clipboard for you to paste
@@ -498,6 +499,11 @@ def word_timings(result: object) -> list[list] | None:
     return [[text, round(start, 2), round(end, 2)] for text, start, end in words if text]
 
 
+def _spoken(text: str) -> list[str]:
+    """Just the words, for comparing text without case or punctuation."""
+    return re.findall(r"\w+", text.lower())
+
+
 def transcribe(model, audio: Path | mx.array) -> Transcript:
     """One clip in, text out. Takes a file, or 16kHz samples from model_audio().
 
@@ -506,10 +512,17 @@ def transcribe(model, audio: Path | mx.array) -> Transcript:
 
     The vocabulary is applied twice over: as Qwen3-ASR's `system_prompt`, which biases
     decoding itself, and as a text fix afterwards for what that missed. Measured on
-    20260817-111314.wav (now in the bucket's legacy/), biasing alone turned "NemoTone" into "Nemotron" for
-    +0.01s; on the next clip it did not, which is why the second pass exists.
+    20260817-111314.wav (now in the bucket's legacy/), biasing alone turned "NemoTone" into
+    "Nemotron" for +0.01s; on the next clip it did not, which is why the second pass exists.
+
+    Qwen3-ASR invents text when a clip holds little or no speech: it recited the vocabulary on 5
+    of 90 saved clips, and repeated one word 4,000 times on another, which took minutes. Both are
+    returned as empty, with what it wrote kept in raw_text.
     """
     terms, aliases = load_vocab()
+    seconds = (audio.shape[0] / SAMPLE_RATE if isinstance(audio, mx.array)
+               else sf.info(audio).duration)
+    max_tokens = min(8192, int(50 + MAX_TOKENS_PER_SECOND * seconds))   # 8192: its own limit
     result = generate_transcription(
         model=model, audio=audio if isinstance(audio, mx.array) else str(audio),
         language=LANGUAGE,
@@ -517,12 +530,21 @@ def transcribe(model, audio: Path | mx.array) -> Transcript:
         # Dropped by generate_transcription for models whose generate() has no such
         # parameter (whisper), so this stays valid if REPO changes.
         system_prompt=", ".join(terms) if terms else None,
+        max_tokens=max_tokens,
     )
     if not hasattr(result, "text"):
         # generate_transcription also writes output_path, so it can plausibly return None;
         # str(None) would paste the word "None" into your document.
         raise RuntimeError(f"no .text on {type(result).__name__}: {result!r}")
     raw = result.text.strip()
+    # ponytail: a loop after real speech drops that speech too. The clip and raw_text are kept;
+    # cut only the repeats if it ever happens.
+    looped = getattr(result, "generation_tokens", 0) >= max_tokens
+    # Three terms or more: a list of one or two could be all you really said.
+    recited = len(terms) > 2 and _spoken(raw) == _spoken(" ".join(terms))
+    if looped or recited:
+        print(f"discarded invented text ({'endless repeat' if looped else 'the vocabulary list'})")
+        return Transcript("", raw, None)
     return Transcript(apply_vocab(raw, terms, aliases), raw, word_timings(result))
 
 
@@ -1161,7 +1183,9 @@ class Recorder:
                         "ok" if text else "empty", context)
             if not text:
                 print("empty transcript, nothing pasted")
-                self._flash("empty transcript — nothing heard")
+                # raw_text without text means transcribe() threw invented words away.
+                self._flash("made-up text discarded — audio saved" if heard.raw_text
+                            else "empty transcript — nothing heard")
                 return
             # No panel flash of the transcript on the way out: it would mean either delaying
             # the paste by HOLD_SECONDS or re-activating this app immediately after posting
@@ -1699,6 +1723,36 @@ def check_transcript() -> None:
     assert word_timings(SimpleNamespace(sentences=[])) is None
 
 
+def check_invented() -> None:
+    """Text the model made up, on audio with little or no speech, must not reach your document."""
+    calls: list[dict] = []
+
+    def run(text: str, tokens: int, seconds: float = 2.0) -> Transcript:
+        def fake(**kwargs) -> SimpleNamespace:
+            calls.append(kwargs)
+            return SimpleNamespace(text=text, generation_tokens=tokens)
+        globals()["generate_transcription"] = fake
+        return transcribe(None, mx.zeros(int(seconds * SAMPLE_RATE)))
+
+    real = {n: globals()[n] for n in ("generate_transcription", "load_vocab")}
+    globals()["load_vocab"] = lambda: (["Qwen3", "Nemotron", "Mel spectrogram"], {})
+    try:
+        assert run("Open the Nemotron page.", 7).text == "Open the Nemotron page."
+        assert calls[-1]["max_tokens"] == 90                      # 50 + 20 a second
+        run("Hello.", 3, seconds=MAX_SECONDS)
+        assert calls[-1]["max_tokens"] == 8192                    # never above the model's own
+        looped = run("Oh, oh, oh, oh", 90)
+        assert (looped.text, looped.raw_text) == ("", "Oh, oh, oh, oh")
+        recited = run("Qwen3, Nemotron, Mel spectrogram.", 12)
+        assert (recited.text, recited.raw_text) == ("", "Qwen3, Nemotron, Mel spectrogram.")
+        said = "Compare Qwen3, Nemotron, Mel spectrogram."
+        assert run(said, 14).text == said                         # the words inside real speech
+        globals()["load_vocab"] = lambda: (["Claude"], {})
+        assert run("Claude.", 3).text == "Claude."                # one word can be a real answer
+    finally:
+        globals().update(real)
+
+
 def check_outcomes() -> None:
     """Every recording leaves the right file and row, whatever goes wrong after the mic opens.
 
@@ -1911,6 +1965,7 @@ def check_recording() -> None:
         try:
             check_audio()
             check_transcript()
+            check_invented()
             check_outcomes()
             check_sync_menu()
         finally:
