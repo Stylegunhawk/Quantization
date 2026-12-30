@@ -107,15 +107,15 @@ def load(repo: str, precision: str):
     return model
 
 
-def exact_features(model) -> None:
-    """Compute the audio features in float32, then convert them to the precision of the weights.
-    Rounding the sound itself first loses more. Only for models built like Parakeet."""
+def convert_features(model) -> None:
+    """Convert finished audio features to the precision of the weights, whatever they were computed
+    in. Computing them in float16 overflows. Only for models built like Parakeet."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
     module = sys.modules[type(model).__module__]
     if not hasattr(module, "log_mel_spectrogram"):
-        raise SystemExit("--features float32 is not supported for this model")
+        raise SystemExit("--features is not supported for this model")
     target = tree_flatten(model.parameters())[0][1].dtype
     original = module.log_mel_spectrogram
     module.log_mel_spectrogram = lambda audio, *args: original(audio, *args).astype(target)
@@ -151,9 +151,10 @@ def main() -> None:
     parser.add_argument("--label", help="name for this run; default is the model and precision")
     parser.add_argument("--precision", default="native",
                         choices=["native", "float32", "float16", "bfloat16"])
-    parser.add_argument("--features", choices=["model", "float32"], default="model",
-                        help="with --precision: audio features in that precision, or in float32 "
-                             "and then converted")
+    parser.add_argument("--features", choices=["model", "native", "float32"], default="model",
+                        help="with --precision: compute audio features in that precision, or as "
+                             "the unconverted model does, or in float32; the last two are then "
+                             "converted")
     parser.add_argument("--vocab", type=Path, help="vocab.txt, given to models that take a prompt")
     parser.add_argument("--every", type=int, default=1, help="use every Nth clip")
     parser.add_argument("--max-seconds", type=float, default=float("inf"))
@@ -185,17 +186,18 @@ def main() -> None:
 
     from metrics import measure, measure_load
 
-    if args.precision != "native":      # dropped by models whose generate() takes no dtype
+    if args.precision != "native" and args.features != "native":
+        # dropped by models whose generate() takes no dtype
         options["dtype"] = mx.float32 if args.features == "float32" else getattr(mx, args.precision)
-    elif args.features != "model":
+    elif args.precision == "native" and args.features != "model":
         parser.error("--features needs --precision")
     started, swap_before = time.strftime("%Y-%m-%d %H:%M:%S"), psutil.swap_memory().used / MB
     guard = MemoryGuard(args.max_mb)
     guard.start()
     model, loading = measure_load(lambda: load(repo, args.precision))
     load_peak_mb = guard.restart("warm-up")
-    if args.features == "float32":
-        exact_features(model)
+    if args.features != "model":
+        convert_features(model)
     seen = {"dtypes": set(), "bad": 0}
     watch_encoder(model, seen)
 

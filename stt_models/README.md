@@ -64,7 +64,8 @@ transcript is left on the clipboard rather than typed into the wrong window.
 
 Push-to-talk, not streaming: no text appears until you stop. At the 0.6B's
 measured RTF of 0.064 a 10s utterance transcribes in ~0.6s, so the wait after you
-stop is short enough that partial results aren't worth the complexity. Streaming
+stop is short enough that partial results aren't worth the complexity. That is a benchmark figure:
+on a busy 8GB Mac, real Parakeet waits were 1 to 25s (`docs/RESULTS.md`, 2026-12-30). Streaming
 models (`nemotron-3.5-asr-streaming`, `Voxtral-Realtime`) are the upgrade path if
 long-form dictation ever needs it.
 
@@ -79,6 +80,9 @@ like `vocab.txt` — it is which model *you* picked) and restored next launch.
 | Qwen3-ASR 0.6B | batch — pastes when you stop | 1375MB — the startup default |
 | Qwen3-ASR 1.7B | batch | 2426MB |
 | Nemotron 0.6B — live | live — types as you speak | **942MB**, the lightest |
+
+These peaks are for a clip of a few seconds. Longer ones need more: on a
+109s dictation the whole process needed about 5000MB with Parakeet and 4488MB with Qwen 1.7B.
 
 Parakeet is 2.04× faster than Qwen3-0.6B and the only model that gets the benchmark clip
 fully right (`docs/RESULTS.md`), but it costs 2× the memory — so the *startup* default stays
