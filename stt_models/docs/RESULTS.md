@@ -985,6 +985,9 @@ clicks, a 50 Hz hum, a loud burst, long silence before and after, half and doubl
 changed on any of the 108, 107 were identical to the character, and no NaN or infinity appeared.
 Highest memory was 2884 MB against 5078.
 
+The app's 16-bit version also gave the same text, character for character, as the version tested above
+on all 452 clips: the 365 and the 87 made ones.
+
 ### Memory grows with the length of the clip
 
 Parakeet reads a clip in one piece, so its peak depends on how long you spoke:
@@ -1023,6 +1026,9 @@ This is the closest of these tests to daily use, and it fits the long waits in t
 the unused model out of memory would explain it; that was not measured directly. One short clip and
 two runs each, on a Mac with 3 to 4 GB of swap already in use: trust the direction, not the exact
 ratio. An earlier 32-bit run is left out because the Mac slept during it.
+
+Through the app's own engine, 16-bit only, one run: 0.09 s before the pause and 0.44 s after it, with
+2.5 GB of swap in use at the end.
 
 ## Three models compared, 2026-12-30
 
