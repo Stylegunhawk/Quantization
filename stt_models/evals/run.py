@@ -240,8 +240,12 @@ def main() -> None:
             after_idle = measure(lambda: transcribe(first))[1]["latency_s"]
 
     waits = sorted(row["latency_s"] for row in rows)
-    commit = subprocess.run(["git", "-C", str(HERE), "describe", "--always", "--dirty"],
-                            capture_output=True, text=True).stdout.strip()
+    def git(*command: str) -> str:
+        return subprocess.run(["git", "-C", str(HERE.parent), *command],
+                              capture_output=True, text=True).stdout.strip()
+
+    # Only changes in this folder can affect the result, not the rest of the repo.
+    commit = git("rev-parse", "--short", "HEAD") + "-dirty" * bool(git("status", "--short", "."))
     checked = bool(seen["dtypes"])
     summary = json.dumps({
         "label": label, "model": repo, "clips": len(rows), "started": started,

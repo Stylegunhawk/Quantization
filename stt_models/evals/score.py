@@ -84,6 +84,12 @@ def report(paths: list[Path], refs: dict[str, str], partial: bool = False) -> No
     if stopped and not partial:
         raise SystemExit(f"unfinished, no summary beside them: {', '.join(stopped)}. They may lack "
                          "the longest clips; rerun, or pass --partial")
+    for path in paths:
+        summary = path.with_suffix(".summary.json")
+        bad = json.loads(summary.read_text(encoding="utf-8"))["non_finite"] if summary.exists() else 0
+        if isinstance(bad, int) and bad:
+            print(f"WARNING: {path.stem} overflowed (NaN or infinity) on {bad} clips; "
+                  "their text can't be trusted")
     shared = [wav for wav in runs[base] if all(wav in run for run in runs.values())]
     uneven = {name: len(run) for name, run in runs.items() if len(run) != len(shared)}
     if not shared or (uneven and not partial):
