@@ -1070,18 +1070,26 @@ class Recorder:
         # keypress reads as a hotkey that didn't work.
         self.ui.icon(ICON_RECORDING)
         self.ui.show(f"🔴 recording…   {HOTKEY_NAME} to stop")
+        try:
+            stream = open_input_stream(self._on_block)
+            stream.start()
+        except Exception as exc:      # without this the panel says "recording" to a dead mic
+            print(f"could not open the microphone: {exc!r}")
+            self.ui.icon(ICON_IDLE)
+            self._flash("could not open the microphone")
+            self._restore_focus()
+            return
+        self.stream = stream
+        self.context = recording_context(
+            str(self.target.localizedName()) if self.target is not None else None)
+        print("recording…")
+        threading.Thread(target=self._tick, args=(self.session,), daemon=True).start()
         # Auto-stop guard. A timer rather than a check inside the callback, so it fires even
         # if the mic goes silent or the device disappears mid-recording. Daemon, or a pending
         # timer keeps the process alive for MAX_SECONDS after you quit.
         self.timer = threading.Timer(MAX_SECONDS, self._auto_stop, args=(self.session,))
         self.timer.daemon = True
         self.timer.start()
-        self.stream = open_input_stream(self._on_block)
-        self.stream.start()
-        self.context = recording_context(
-            str(self.target.localizedName()) if self.target is not None else None)
-        print("recording…")
-        threading.Thread(target=self._tick, args=(self.session,), daemon=True).start()
 
     def _tick(self, session: int) -> None:
         """Repaint the meter at 10Hz until this recording ends.
@@ -1304,8 +1312,14 @@ class LiveSession:
         take = self.take = LiveTake()
         self.ui.icon(ICON_RECORDING)
         app = frontmost_name()
-        self.stream = open_input_stream(lambda block: self._on_block(take, block))
-        self.stream.start()
+        try:
+            stream = open_input_stream(lambda block: self._on_block(take, block))
+            stream.start()
+        except Exception as exc:
+            print(f"could not open the microphone: {exc!r}")
+            self.ui.icon(ICON_IDLE)
+            return
+        self.stream = stream
         take.context = recording_context(app)
         self.worker = threading.Thread(target=self._run, args=(take, self.worker), daemon=True)
         self.worker.start()
@@ -1438,8 +1452,13 @@ class Engine:
         try:
             if self.session is not None:
                 # close(), not cancel(): this also waits for the clip in progress, which needs the
-                # model being replaced. If it takes too long this raises, and we keep that model.
-                self.session.close()
+                # model being replaced. If that takes too long, keep the model we have.
+                try:
+                    self.session.close()
+                except TimeoutError as exc:
+                    print(f"kept {self.name}: {exc}")
+                    self.ui.status("still transcribing — try again")
+                    return
             repo, mode = MODELS[name]
             self.ui.icon(ICON_BUSY)
             self.ui.status(f"⏳ loading {name}…")
@@ -1965,6 +1984,9 @@ def check_release() -> None:
     """
     class Model:
         """Stands in for the weights; a weakref to it says whether anything still holds them."""
+        def __init__(self) -> None:
+            self.me = self      # real models hold themselves too, so only gc.collect() frees them
+
         def _decode_prompted_chunks(self, chunks):
             for _ in chunks:
                 pass
@@ -1977,8 +1999,9 @@ def check_release() -> None:
                 yield None
 
     noise = (np.random.default_rng(0).standard_normal((4800, 1)) * 3000).astype("int16")
-    ui = SimpleNamespace(**{n: lambda *a: None for n in ("icon", "show", "status", "hide",
-                                                         "mark_model")})
+    icons, said = [], []
+    ui = SimpleNamespace(icon=icons.append, show=said.append, status=said.append,
+                         hide=lambda: None, mark_model=lambda name: None)
     mics: list = []
     opened: list[SimpleNamespace] = []
     gate = threading.Event()
@@ -2081,6 +2104,7 @@ def check_release() -> None:
         globals()["RELEASE_SECONDS"] = 0.05
         engine.switch("b")
         assert engine.name == "a" and current[0]() is not None, "gave up the working model"
+        assert said[-1] == "still transcribing — try again", said[-1]
         globals()["RELEASE_SECONDS"] = real["RELEASE_SECONDS"]
         gate.set(); worker.join(5)
         rows()
@@ -2101,6 +2125,20 @@ def check_release() -> None:
         mic_count = len(opened)
         old.toggle()
         assert len(opened) == mic_count, "a released recorder opened the mic"
+
+        def no_mic(on_block) -> None:
+            raise RuntimeError("device unavailable")
+
+        for model in ("a", "live"):
+            start(f"no microphone, {model}", model)
+            globals()["open_input_stream"] = no_mic
+            engine.toggle()
+            assert icons[-1] == ICON_IDLE and timers() == before, "still looks like a recording"
+            assert model == "live" or said[-1] == "could not open the microphone", said[-1]
+            globals()["open_input_stream"] = open_fake
+            engine.toggle(); speak(); engine.toggle()
+            engine.switch("b")
+            assert rows() == ["ok"], "the next recording must work"
 
         start("after a failed load")
         engine.switch("broken")
