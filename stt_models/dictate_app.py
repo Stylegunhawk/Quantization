@@ -1790,10 +1790,17 @@ def check_float16() -> None:
         return {value.dtype for _, value in tree_flatten(model.parameters())}
 
     real = {n: globals()[n] for n in ("load_model", "WARMUP_AUDIO")}
-    globals().update(load_model=lambda repo, **options: Tiny(), WARMUP_AUDIO=Path("none"))
+    lazy: list[bool] = []
+
+    def fake(repo: str, **options) -> Tiny:
+        lazy.append(options.get("lazy", False))
+        return Tiny()
+
+    globals().update(load_model=fake, WARMUP_AUDIO=Path("none"))
     try:
         model = load_and_warm(*MODELS["Parakeet 0.6B"])
         assert dtypes(model) == {mx.float16, mx.int32}, dtypes(model)
+        assert lazy == [True], "all 2.5GB would be in memory before it is halved"
         for given in (mx.bfloat16, mx.float32):
             assert model.decode(mx.ones((1, 2), given)) == mx.float16, given
         for name, (repo, mode) in MODELS.items():
