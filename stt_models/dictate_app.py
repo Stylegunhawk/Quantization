@@ -39,6 +39,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import sounddevice as sd
 import soundfile as sf
@@ -74,6 +75,7 @@ from AppKit import (
 from ApplicationServices import AXIsProcessTrustedWithOptions, kAXTrustedCheckOptionPrompt
 from Foundation import NSObject
 from mlx_audio.stt.generate import generate_transcription
+from mlx.utils import tree_flatten
 from mlx_audio.stt.utils import load_model
 from PyObjCTools import AppHelper
 from Quartz import (
@@ -163,8 +165,8 @@ KEY_V, KEY_ESC, KEY_DELETE = 9, 53, 51
 # silently broke (a stray main() local kept the startup model alive, and a 942MB swap cost
 # 1656MB). `--models --swap` is the check; run it after touching this dict.
 #
-# Parakeet raises the ceiling: 2617MB resident, the heaviest entry here and above the 1.7B.
-# Two of *those* would be 5.2GB, i.e. hard swapping. Nothing may hold a second reference.
+# Peaks also grow with the clip: a 109s one took 2.8GB with Parakeet and 4.5GB with the 1.7B, so
+# a second model on top of either is hard swapping. Nothing may hold a second reference.
 #
 # "batch" transcribes once when you stop; "live" types as you speak. Adding a model is one
 # line here, as long as mlx_audio can load it and the mode matches how it decodes.
@@ -174,10 +176,10 @@ MODELS = {
     "Qwen3-ASR 1.7B": ("mlx-community/Qwen3-ASR-1.7B-4bit", "batch"),
     "Nemotron 0.6B — live": ("mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit", "live"),
 }
-# Parakeet is 2.04x faster and more accurate (docs/RESULTS.md), but it is also 2x the memory,
-# and this is the model loaded at *startup* on a machine that boots with ~1.4GB free. The
-# light one stays the default; pick Parakeet from the menu and the choice persists in
-# model.txt. Flip this line if you'd rather pay the memory every launch.
+FLOAT16 = {MODELS["Parakeet 0.6B"][0]}   # published in 32-bit; the others are already 4 or 8-bit
+# Parakeet is 2.04x faster and more accurate (docs/RESULTS.md). It was also 2x the memory until
+# it was loaded in 16-bit, which is why it is not the default; pick it from the menu and the
+# choice persists in model.txt.
 DEFAULT_MODEL = "Qwen3-ASR 0.6B"
 MODEL_FILE = HERE / "model.txt"     # remembers the choice; same idea as vocab.txt
 REPO = MODELS[DEFAULT_MODEL][0]     # derived, not a second copy that can drift from MODELS
@@ -1583,10 +1585,26 @@ def install_hotkey(recorder) -> object:
     return tap
 
 
+def to_float16(model) -> None:
+    """Halve a lazily loaded 32-bit Parakeet. Same words on 452 test clips, 25% faster, and 2.1GB
+    less at its peak (docs/RESULTS.md, "Parakeet in 16-bit").
+
+    The features are computed as before and then converted. Computing them in float16 overflows
+    and loses whole clips; not converting them puts the maths back in 32-bit.
+    """
+    model.set_dtype(mx.float16)
+    decode = model.decode
+    model.decode = lambda mel: decode(mel.astype(mx.float16))
+    mx.eval(model.parameters())
+
+
 def load_and_warm(repo: str = REPO, mode: str = "batch"):
     """Load one model and burn its one-time Metal kernel-compile tax."""
     t0 = time.perf_counter()
-    model = load_model(repo)
+    # Lazy, so the 32-bit weights are converted as they are read and never all exist at once.
+    model = load_model(repo, lazy=repo in FLOAT16)
+    if repo in FLOAT16:
+        to_float16(model)
     # Without this the first dictation after a load pays ~4x the latency of every later one —
     # the exact confound that invalidated the first benchmark run (docs/RESULTS.md bug #1).
     if WARMUP_AUDIO.exists():
@@ -1802,6 +1820,45 @@ def check_invented() -> None:
         assert run(said, 14).text == said                         # the words inside real speech
         globals()["load_vocab"] = lambda: (["Claude"], {})
         assert run("Claude.", 3).text == "Claude."                # one word can be a real answer
+    finally:
+        globals().update(real)
+
+
+def check_float16() -> None:
+    """Parakeet loads in 16-bit, its audio features included; every other model is untouched.
+
+    One 32-bit value reaching the encoder silently turns all its maths back to 32-bit: same
+    words, none of the speed.
+    """
+    class Tiny(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layer = nn.Linear(2, 2)
+            self.steps = mx.array([1, 2])
+
+        def decode(self, mel: mx.array) -> mx.Dtype:
+            return self.layer(mel).dtype
+
+    def dtypes(model) -> set:
+        return {value.dtype for _, value in tree_flatten(model.parameters())}
+
+    real = {n: globals()[n] for n in ("load_model", "WARMUP_AUDIO")}
+    lazy: list[bool] = []
+
+    def fake(repo: str, **options) -> Tiny:
+        lazy.append(options.get("lazy", False))
+        return Tiny()
+
+    globals().update(load_model=fake, WARMUP_AUDIO=Path("none"))
+    try:
+        model = load_and_warm(*MODELS["Parakeet 0.6B"])
+        assert dtypes(model) == {mx.float16, mx.int32}, dtypes(model)
+        assert lazy == [True], "all 2.5GB would be in memory before it is halved"
+        for given in (mx.bfloat16, mx.float32):
+            assert model.decode(mx.ones((1, 2), given)) == mx.float16, given
+        for name, (repo, mode) in MODELS.items():
+            if name != "Parakeet 0.6B":
+                assert mx.float16 not in dtypes(load_and_warm(repo, mode)), name
     finally:
         globals().update(real)
 
@@ -2196,6 +2253,7 @@ def check_recording() -> None:
             check_audio()
             check_transcript()
             check_invented()
+            check_float16()
             check_outcomes()
             check_release()
             check_sync_menu()

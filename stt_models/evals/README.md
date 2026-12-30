@@ -24,6 +24,9 @@ works here with no change. To test your own recordings, point `--clips` at any f
 add a `refs.json` (`{"clip.wav": "what was said"}`) to score them. Give silent clips an empty script
 to catch invented words.
 
+The app loads Parakeet in 16-bit: `--precision float16 --features native`. Without options `run.py`
+tests the model as published, in 32-bit.
+
 Other options in `run.py`: `--precision` converts unquantized weights, `--features native` or
 `float32` computes the audio features first and converts them after (Parakeet only; without it, `float16` overflows and can lose a whole clip), `--vocab vocab.txt` gives the word list to models that take one, `--idle-minutes 15` times
 the first clip after the model has sat unused, and `--max-mb` changes the memory limit.

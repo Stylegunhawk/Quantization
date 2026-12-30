@@ -76,21 +76,22 @@ like `vocab.txt` — it is which model *you* picked) and restored next launch.
 
 | menu entry | mode | single-model peak |
 |---|---|---|
-| Parakeet 0.6B | batch | **2719MB** — fastest and most accurate, and the heaviest |
+| Parakeet 0.6B | batch | 1423MB in 16-bit (2719MB before 2026-12-30) — fastest and most accurate |
 | Qwen3-ASR 0.6B | batch — pastes when you stop | 1375MB — the startup default |
-| Qwen3-ASR 1.7B | batch | 2426MB |
+| Qwen3-ASR 1.7B | batch | **2426MB**, the heaviest |
 | Nemotron 0.6B — live | live — types as you speak | **942MB**, the lightest |
 
 These peaks are for a clip of a few seconds. Longer ones need more: on a
-109s dictation the whole process needed about 5000MB with Parakeet and 4488MB with Qwen 1.7B.
+109s dictation the whole process needed 2826MB with Parakeet (about 5000MB in 32-bit) and 4488MB
+with Qwen 1.7B. A 10-minute one, the app's limit, passes 5700MB with Parakeet even in 16-bit.
 
 Parakeet is 2.04× faster than Qwen3-0.6B and the only model that gets the benchmark clip
-fully right (`docs/RESULTS.md`), but it costs 2× the memory — so the *startup* default stays
-Qwen3-ASR 0.6B on a machine that boots with ~1.4GB free. Pick Parakeet once and `model.txt`
-remembers it; change `DEFAULT_MODEL` if you'd rather pay that at every launch.
+fully right (`docs/RESULTS.md`). In 32-bit it cost 2× the memory, so the *startup* default is
+still Qwen3-ASR 0.6B; in 16-bit the two are about level for a short clip. Pick Parakeet once and
+`model.txt` remembers it.
 
 **Exactly one model is ever loaded.** Two resident peak at 2425MB, worse than the 1.7B alone,
-on a machine that already had under 1GB free — and two Parakeets would be 5.4GB. This is the
+on a machine that already had under 1GB free. This is the
 invariant the whole picker is built around, not a nicety: `docs/RESULTS.md` bug #14 is the
 time it broke silently and a 942MB model cost 1656MB. `--models --swap` re-checks it, and
 every entry above frees back to a peak of 0MB. Switching frees the old model *before* loading

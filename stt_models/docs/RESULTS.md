@@ -34,7 +34,7 @@ that time divided by the clip's length. Figures were measured by the implementer
 | 12-30 | [Parakeet precision](#parakeet-in-16-bit-2026-12-30) | Parakeet, seven versions | 365 clips, 90 min | about 25% faster | 2.1 GB lower peak | `float16`, features as today: no word changed | done |
 | 12-30 | First `float16` run | Parakeet | 90 clips | not usable | not usable | the maths ran in 32-bit | **invalid** |
 | 12-30 | [Silence and noise](#silence-noise-and-cut-off-speech) | Parakeet, Nemotron, Qwen 1.7B | 87 made clips | RTF 0.034, 0.200, 0.161 | see section | Qwen invents text on every silent clip; Parakeet blank on 4 of 8 cut-off clips | done |
-| 12-30 | [Long clips](#memory-grows-with-the-length-of-the-clip) | Parakeet 32-bit, 16-bit | 2, 3 and 5 min | 3.8 and 2.8 s at 2 min | 5251 and 2904 MB at 2 min | 32-bit stopped at 5 min | done; 10 min **not run** |
+| 12-30 | [Long clips](#memory-grows-with-the-length-of-the-clip) | Parakeet 32-bit, 16-bit | 2, 3 and 5 min | 3.8 and 2.8 s at 2 min | 5251 and 2904 MB at 2 min | 32-bit stopped at 5 min, 16-bit at 10 | done |
 | 12-30 | [First clip after a pause](#the-first-clip-after-a-pause) | Parakeet 32-bit, 16-bit | 10 idle minutes | 7.1 and 2.2 s; 0.53 and 0.55 s | - | 16-bit recovers much faster | done, two runs each |
 | 12-30 | [Switching models](#switching-after-a-recording-left-two-models-in-memory) | Parakeet, Nemotron, Qwen 1.7B | 12 situations | - | old model held: 2550 MB before, 0 to 37 MB now | leak fixed | done; lid and unplugging **not run** |
 | - | Accuracy on Svarah (Indian English) | - | 9.6 h | - | - | needs its terms accepted | **not run** |
@@ -916,7 +916,7 @@ Measured with Parakeet on the 8GB M1, after Dictate began saving 48kHz audio.
 
 **Loading Parakeet in `float16`, with its audio features computed as they are today and then
 converted, changed no word on 365 clips, runs about 25% faster and lowers peak memory by 2.1 GB.** It
-is not in the app yet. "Changed" means the words themselves, ignoring punctuation and capitals.
+is what the app loads now (`to_float16` in `dictate_app.py`). "Changed" means the words themselves, ignoring punctuation and capitals.
 
 The checkpoint is 32-bit: all 627,052,166 parameters are `F32`, 2508 MB. This file called it bf16
 until today. No download is needed: load it lazily, `set_dtype`, then evaluate.
@@ -1004,6 +1004,17 @@ when the next model starts to load:
 - **Not covered:** closing the lid or unplugging the microphone during a recording. Both need a hand
   test.
 
+### The app's own code, on awkward sound
+
+The app's loader and `transcribe()`, 32-bit against 16-bit: the 90 clips again, and 18 made ones
+(clipped 20 and 200 times over, a DC offset, very quiet, 0.3 to 1 s, a full-scale tone and noise,
+clicks, a 50 Hz hum, a loud burst, long silence before and after, half and double speed). No word
+changed on any of the 108, 107 were identical to the character, and no NaN or infinity appeared.
+Highest memory was 2884 MB against 5078.
+
+The app's 16-bit version also gave the same text, character for character, as the version tested above
+on all 452 clips: the 365 and the 87 made ones.
+
 ### Memory grows with the length of the clip
 
 Parakeet reads a clip in one piece, so its peak depends on how long you spoke:
@@ -1017,6 +1028,7 @@ Parakeet reads a clip in one piece, so its peak depends on how long you spoke:
 | 2 min | 5251 MB | 2904 MB |
 | 3 min | 5624 MB | 3524 MB |
 | 5 min | stopped at the 6000 MB limit | 5469 MB |
+| 10 min, the longest the app records | not run | stopped at a 5700 MB limit |
 
 **The app's 32-bit version needs about 5000 MB for a real 109 s dictation**, and the app allows 10
 minutes. Its first run passed 5000 MB there and was stopped; the rerun in the table peaked at 4924.
@@ -1041,6 +1053,9 @@ This is the closest of these tests to daily use, and it fits the long waits in t
 the unused model out of memory would explain it; that was not measured directly. One short clip and
 two runs each, on a Mac with 3 to 4 GB of swap already in use: trust the direction, not the exact
 ratio. An earlier 32-bit run is left out because the Mac slept during it.
+
+Through the app's own engine, 16-bit only, one run: 0.09 s before the pause and 0.44 s after it, with
+2.5 GB of swap in use at the end.
 
 ## Three models compared, 2026-12-30
 
