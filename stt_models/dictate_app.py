@@ -163,8 +163,8 @@ KEY_V, KEY_ESC, KEY_DELETE = 9, 53, 51
 # silently broke (a stray main() local kept the startup model alive, and a 942MB swap cost
 # 1656MB). `--models --swap` is the check; run it after touching this dict.
 #
-# Parakeet raises the ceiling: 2617MB resident, the heaviest entry here and above the 1.7B.
-# Two of *those* would be 5.2GB, i.e. hard swapping. Nothing may hold a second reference.
+# Peaks also grow with the clip: a 109s one took 2.8GB with Parakeet and 4.5GB with the 1.7B, so
+# a second model on top of either is hard swapping. Nothing may hold a second reference.
 #
 # "batch" transcribes once when you stop; "live" types as you speak. Adding a model is one
 # line here, as long as mlx_audio can load it and the mode matches how it decodes.
@@ -175,10 +175,9 @@ MODELS = {
     "Nemotron 0.6B — live": ("mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit", "live"),
 }
 FLOAT16 = {MODELS["Parakeet 0.6B"][0]}   # published in 32-bit; the others are already 4 or 8-bit
-# Parakeet is 2.04x faster and more accurate (docs/RESULTS.md), but it is also 2x the memory,
-# and this is the model loaded at *startup* on a machine that boots with ~1.4GB free. The
-# light one stays the default; pick Parakeet from the menu and the choice persists in
-# model.txt. Flip this line if you'd rather pay the memory every launch.
+# Parakeet is 2.04x faster and more accurate (docs/RESULTS.md). It was also 2x the memory until
+# it was loaded in 16-bit, which is why it is not the default; pick it from the menu and the
+# choice persists in model.txt.
 DEFAULT_MODEL = "Qwen3-ASR 0.6B"
 MODEL_FILE = HERE / "model.txt"     # remembers the choice; same idea as vocab.txt
 REPO = MODELS[DEFAULT_MODEL][0]     # derived, not a second copy that can drift from MODELS
