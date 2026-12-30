@@ -36,6 +36,7 @@ that time divided by the clip's length. Figures were measured by the implementer
 | 12-30 | [Silence and noise](#silence-noise-and-cut-off-speech) | Parakeet, Nemotron, Qwen 1.7B | 87 made clips | RTF 0.034, 0.200, 0.161 | see section | Qwen invents text on every silent clip; Parakeet blank on 4 of 8 cut-off clips | done |
 | 12-30 | [Long clips](#memory-grows-with-the-length-of-the-clip) | Parakeet 32-bit, 16-bit | 2, 3 and 5 min | 3.8 and 2.8 s at 2 min | 5251 and 2904 MB at 2 min | 32-bit stopped at 5 min | done; 10 min **not run** |
 | 12-30 | [First clip after a pause](#the-first-clip-after-a-pause) | Parakeet 32-bit, 16-bit | 10 idle minutes | 7.1 and 2.2 s; 0.53 and 0.55 s | - | 16-bit recovers much faster | done, two runs each |
+| 12-30 | [Switching models](#switching-after-a-recording-left-two-models-in-memory) | Parakeet, Nemotron, Qwen 1.7B | 12 situations | - | old model held: 2550 MB before, 0 to 37 MB now | leak fixed | done; lid and unplugging **not run** |
 | - | Accuracy on Svarah (Indian English) | - | 9.6 h | - | - | needs its terms accepted | **not run** |
 | - | Filler words ("um", "uh") | CrisperWhisper | - | - | - | needs a download | **not run** |
 
@@ -973,9 +974,35 @@ set of runs.
 | Afterwards | 3022 MB | 2068 MB |
 | After switching to Nemotron | 1315 MB | 1332 MB |
 
-Switching freed the old model every time. This test made no recording, so it does not cover the
-known leak: after a Parakeet recording, the unfinished 10-minute auto-stop timer still holds the
-model when you switch.
+Switching freed the old model every time. This test made no recording, so it missed the leak below.
+
+### Switching after a recording left two models in memory
+
+Found 2026-12-22, fixed 2026-12-30. The recorder holds the model, and three things could hold the
+recorder: the 10-minute auto-stop timer, the thread drawing the level meter, and a clip still being
+transcribed, which a switch did not wait for. Cancelling the timer alone left the other two. Now a
+switch waits for the clip, then the recorder lets go of the model itself.
+
+Real models through the app's `Engine`, with a stand-in microphone. "Held" is MLX memory still in use
+when the next model starts to load:
+
+| Switching | Held before the fix | Held now |
+|---|---|---|
+| after a recording | 2550 MB | 0 MB |
+| while recording, or transcribing a 60 s clip | not reached: stopped at the 5700 MB limit | 0 MB |
+| from live mode, idle or recording | not reached | 0 MB |
+| Parakeet to Qwen 1.7B and back | not run | 0 MB |
+| 10 times in a row | not run | 0 MB; memory within 70 MB of the first |
+| after auto-stop, or after a load that failed | not run | 0 MB |
+| twice, 0.2 s apart; again after a refused switch | not run | 37 MB |
+
+- **A clip that takes over 60 s to transcribe refuses the switch.** The model in use stays, and the
+  panel says to try again.
+- **Two clips at once on one model** gave the same words as one at a time, with Parakeet and Qwen.
+- **A microphone that will not open** used to leave the panel on "recording". It now says so.
+- **Quitting during a transcription** keeps the audio but not the text, and writes no log row.
+- **Not covered:** closing the lid or unplugging the microphone during a recording. Both need a hand
+  test.
 
 ### Memory grows with the length of the clip
 
