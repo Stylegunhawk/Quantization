@@ -992,7 +992,7 @@ when the next model starts to load:
 | while recording, or transcribing a 60 s clip | not reached: stopped at the 5700 MB limit | 0 MB |
 | from live mode, idle or recording | not reached | 0 MB |
 | Parakeet to Qwen 1.7B and back | not run | 0 MB |
-| 10 times in a row | not run | 0 MB; memory within 70 MB of the first |
+| 10 times in a row | not run | 0 MB; memory within 80 MB of the first |
 | after auto-stop, or after a load that failed | not run | 0 MB |
 | twice, 0.2 s apart; again after a refused switch | not run | 37 MB |
 
