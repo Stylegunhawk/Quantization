@@ -15,6 +15,33 @@ single-run numbers are archived in `../results_pre_warmup_fix.csv` and are
 compilation (Bug #1). Two of the three headline claims in the previous
 version of this document were wrong; see "Corrections" at the bottom.
 
+## Test log
+
+Every test of the models, newest last. "Wait" is the time from stopping to text for one clip; RTF is
+that time divided by the clip's length. Figures were measured by the implementer unless marked
+*(app log)* or *(reviewer)*. MB is 1,000,000 bytes; MiB is 1,048,576.
+
+| Date | Test | Models | Audio | Speed | Memory | Result | Status |
+|---|---|---|---|---|---|---|---|
+| 08-12 | [First benchmark](#results) | Whisper small, Qwen 0.6B and 1.7B | one 7 s clip, 3 runs | RTF 0.35, 0.064, 0.150 | peak 1170, 1311, 2314 MiB | Qwen 0.6B fastest | done; superseded 08-31 |
+| 08-17 | [Nemotron look-ahead](#less-look-ahead-is-slower-not-faster) | Nemotron | six saved clips | RTF 0.10 to 0.68 | peak 942 MB | app uses `[56, 3]` | done; one word unresolved |
+| 08-31 | [Three models again](#results--all-three-models-re-measured-in-one-session-2026-08-31) | Parakeet, Qwen 0.6B, Nemotron | one 7 s clip, 3 runs | RTF 0.031, 0.064, 0.105 | peak 2617, 1311, 925 MiB | Parakeet fastest and most accurate | done |
+| 12-22 | [48kHz and cache clearing](#48khz-capture-and-idle-memory-2026-12-22) | Parakeet | 14 s clip, five runs, four rounds | 0.38 to 0.45 s | idle 3164 and 4201 MB before, 2772 and 2860 after | clearing the cache kept | done |
+| 12-22 | Phone speaker into the real app | Nemotron | 25 s of public speech | 0.30 s after stopping | 3554 MB, old model still held | audio, text and log correct | done; raw output not kept |
+| 12-30 | [First benchmark repeated](#the-august-benchmark-repeated) | Parakeet, Nemotron, Qwen 1.7B | one 7 s clip, 3 runs | RTF 0.034, 0.113, 0.149 | peak 2617, 925, 2313 MiB | median RTF within 9% of August | done |
+| 12-30 | [Real waits](#benchmark-speed-is-not-what-you-wait-in-the-app) | Parakeet | 18 dictations | 1.0 to 24.5 s | not logged | far slower than the benchmark | done *(app log)* |
+| 12-30 | [One day's dictation](#which-model-heard-the-user-best) | Nemotron, Parakeet, Qwen 1.7B | 7 clips, 7 min | 1 to 4 s Parakeet, 3 to 11 s Qwen | not compared | Nemotron weakest | done; no written reference |
+| 12-30 | [Parakeet precision](#parakeet-in-16-bit-2026-12-30) | Parakeet, seven versions | 365 clips, 90 min | about 25% faster | 2.1 GB lower peak | `float16`, features as today: no word changed | done |
+| 12-30 | First `float16` run | Parakeet | 90 clips | not usable | not usable | the maths ran in 32-bit | **invalid** |
+| 12-30 | [Silence and noise](#silence-noise-and-cut-off-speech) | Parakeet, Nemotron, Qwen 1.7B | 87 made clips | RTF 0.034, 0.200, 0.161 | see section | Qwen invents text on every silent clip; Parakeet blank on 4 of 8 cut-off clips | done |
+| 12-30 | [Long clips](#memory-grows-with-the-length-of-the-clip) | Parakeet 32-bit, 16-bit | 2, 3 and 5 min | 3.8 and 2.8 s at 2 min | 5251 and 2904 MB at 2 min | 32-bit stopped at 5 min | done; 10 min **not run** |
+| 12-30 | [First clip after a pause](#the-first-clip-after-a-pause) | Parakeet 32-bit, 16-bit | 10 idle minutes | 7.1 and 2.2 s; 0.53 and 0.55 s | - | 16-bit recovers much faster | done, two runs each |
+| - | Accuracy on Svarah (Indian English) | - | 9.6 h | - | - | needs its terms accepted | **not run** |
+| - | Filler words ("um", "uh") | CrisperWhisper | - | - | - | needs a download | **not run** |
+
+The tools for the 12-30 tests are in [`evals/`](../evals/README.md). Voice cloning has its own log in
+[`tts_models/voice_clone/RUNS.md`](../../tts_models/voice_clone/RUNS.md).
+
 ## Models tested
 
 | Model | Runtime | Size on disk | Notes |
@@ -482,8 +509,9 @@ Live latency is a different quantity from this table: it is
 be encoded. So `[56, 13]` trails your voice by ~1.1s and `[56, 3]` by ~0.32s.
 
 **`[56, 3]` was the app's setting on that reasoning, and it was wrong** — see
-"Look-ahead is not a latency/accuracy trade" below. The app now uses the
-model's default `[56, 13]`.
+"Look-ahead is not a latency/accuracy trade" below. ~~The app now uses the
+model's default `[56, 13]`.~~ **Corrected 2026-12-30:** the app ships `[56, 3]`, for the reason in
+"Correction: matches the offline reference is fidelity, not accuracy".
 
 ### Look-ahead is not a latency/accuracy trade — smaller is just worse
 
@@ -661,8 +689,8 @@ live mode breaks and batch mode does not.
 
 ## Parakeet-TDT-0.6B-v3 — the fastest and the most accurate, at 2× the memory
 
-`mlx-community/parakeet-tdt-0.6b-v3`, 2.3GB on disk (bf16 — mlx-community
-publishes no quantised variant). A TDT (token-and-duration Transducer)
+`mlx-community/parakeet-tdt-0.6b-v3`, 2.3GB on disk (~~bf16~~ **32-bit**, corrected
+2026-12-30 — mlx-community publishes no quantised variant). A TDT (token-and-duration Transducer)
 FastConformer. Listed as "tested" in `README.md` since this folder was
 created; it was not. It is now.
 
@@ -771,10 +799,11 @@ about the app rather than the benchmark:
   weights were still held by a `main()` local. Parakeet + anything is
   ~3.5GB. The one-model-at-a-time design is what makes it survivable, and
   that design is now load-bearing rather than merely tidy.
-- 2617MB is a **bf16** number. Every other model in this table is quantised
+- 2617MB is a ~~**bf16**~~ **32-bit** number (corrected 2026-12-30). Every other model in this table is quantised
   (4-bit or 8-bit). An 8-bit Parakeet would plausibly land near Nemotron's
-  925MB with most of the speed, and none exists on the Hub today — which is
-  the single highest-value thing anyone could do to this comparison.
+  925MB with most of the speed, ~~and none exists on the Hub today — which is
+  the single highest-value thing anyone could do to this comparison~~. Several exist now
+  (2026-12-30), from other publishers and untested here; 16-bit is tested below.
 
 ### Recommendation, and what it costs
 
@@ -788,8 +817,8 @@ without the same private-API surgery documented above, against a model that
 has no trained look-ahead settings to surgery *with*.
 
 Costs, stated plainly: 2× the inference memory, 2× the load time, a
-stutter-duplication failure mode the Qwen models do not have, and a bf16-only
-checkpoint on a machine that has wanted quantised weights for every other
+stutter-duplication failure mode the Qwen models do not have, and a ~~bf16-only~~
+32-bit-only checkpoint (corrected 2026-12-30) on a machine that has wanted quantised weights for every other
 model in this folder.
 
 ### Shipped in the app, as a menu entry and not as the default
@@ -876,8 +905,168 @@ Measured with Parakeet on the 8GB M1, after Dictate began saving 48kHz audio.
   50MB resident and 0.1s per 14s clip. A 97-tap numpy filter costs 0.067% of one core live.
 - **Missed target:** the design asked for at most 60MB of audio memory for a 10-minute clip.
   Recording takes 60MB, transcribing 136MB. It is still below the old code and does not grow.
-- **Not run:** `--models --swap`, because only Parakeet is downloaded; and live mode on the real
-  model, for the same reason. Live mode was checked with a stand-in decoder.
+- ~~**Not run:** `--models --swap`, because only Parakeet is downloaded; and live mode on the real
+  model, for the same reason. Live mode was checked with a stand-in decoder.~~ **Updated
+  2026-12-30:** Nemotron and Qwen 1.7B are downloaded and live mode is in daily use. Switching between
+  Parakeet and Nemotron was measured (see "Parakeet in 16-bit"). `--models --swap` itself is still
+  not run: it would download Qwen 0.6B.
+
+## Parakeet in 16-bit, 2026-12-30
+
+**Loading Parakeet in `float16`, with its audio features computed as they are today and then
+converted, changed no word on 365 clips, runs about 25% faster and lowers peak memory by 2.1 GB.** It
+is not in the app yet. "Changed" means the words themselves, ignoring punctuation and capitals.
+
+The checkpoint is 32-bit: all 627,052,166 parameters are `F32`, 2508 MB. This file called it bf16
+until today. No download is needed: load it lazily, `set_dtype`, then evaluate.
+
+### Every version tested
+
+90 of the user's clips (30.6 min) and 275 public clips with scripts (59.7 min), one version per
+process. "Features" is the precision the sound is prepared in before the model sees it.
+
+| Weights | Features | Maths ran in | Your clips with changed words | Short WER | 1 min WER | Indian English WER | Highest memory |
+|---|---|---|---|---|---|---|---|
+| float32 | bfloat16 | float32 | - (this is the app today) | 1.31% | 1.97% | 17.36% | 4924 MB |
+| **float16** | **bfloat16, converted** | **float16** | **0** | **1.31%** | **1.97%** | **17.36%** | **2826 MB** |
+| float16 | bfloat16, not converted | float32 | 0 | 1.31% | 1.97% | 17.36% | 3990 MB |
+| float16 | float32, converted | float16 | 11 | 1.31% | 1.97% | 17.36% | 2838 MB |
+| float32 | float32 | float32 | 11 | 1.31% | 1.97% | 17.30% | 5024 MB |
+| bfloat16 | bfloat16 | bfloat16 | 15 | 1.34% | 2.05% | 17.82% | 2825 MB |
+| bfloat16 | float32, converted | bfloat16 | 16 | 1.37% | 1.97% | 17.64% | 2837 MB |
+| float16 | float16 | float16 | not run | - | - | - | overflows |
+
+- **The public sets:** 150 short LibriSpeech clips, 25 clips of about a minute joined from the same
+  recordings (so never add the two), and 100 NPTEL lecture clips from 82 speakers. NPTEL's scripts are
+  approximate, so its error rate is too high; only the differences between versions mean something.
+- **Scored with** a one-off script that ignores "uh" and "um". `evals/score.py` keeps them and gives
+  17.82% for the app's version on NPTEL *(reviewer)*.
+- **An average hides lost sentences.** `bfloat16` weights changed 1.7% of words, but 26 of them were
+  the end of one 60 s dictation. Count lost passages separately.
+- **`float16` features overflow.** One 60 s clip came back empty, 157 words lost. Converting finished
+  features avoids it: no NaN or infinity on any clip.
+- **`float16` weights alone do nothing for the maths.** Mixed with `bfloat16` features, MLX computes
+  in 32-bit. The first run made this mistake and matched perfectly for the wrong reason.
+- **Word timings,** recommended version against today's, 12,563 words: 99.99% of starts are within
+  0.1 s and the furthest is 0.16 s; 99.96% of ends are within 0.1 s and the furthest is 0.32 s.
+
+### Speed
+
+53 clips, in the order A B B A, with 3.0 to 3.8 GB of swap in use:
+
+| | First run | Second run |
+|---|---|---|
+| 32-bit, median wait | 0.335 s | 0.336 s |
+| 16-bit, median wait | 0.254 s | 0.252 s |
+
+This is the recommended version. The one with `float32` features gave 0.238 and 0.248 s in an earlier
+set of runs.
+
+### Through the app's own loading and switching code
+
+`Engine.switch`, Parakeet and Nemotron twice each, with the 16-bit load patched in:
+
+| | 32-bit | 16-bit |
+|---|---|---|
+| Loading Parakeet | 2.8 to 3.3 s | 2.4 to 2.5 s |
+| Highest while loading | 3165 MB | 2378 MB |
+| Afterwards | 3022 MB | 2068 MB |
+| After switching to Nemotron | 1315 MB | 1332 MB |
+
+Switching freed the old model every time. This test made no recording, so it does not cover the
+known leak: after a Parakeet recording, the unfinished 10-minute auto-stop timer still holds the
+model when you switch.
+
+### Memory grows with the length of the clip
+
+Parakeet reads a clip in one piece, so its peak depends on how long you spoke:
+
+| Clip | 32-bit | 16-bit |
+|---|---|---|
+| 1 s | 2933 MB | 1843 MB |
+| 10 s | 3370 MB | 1951 MB |
+| 60 s | 4478 MB | 2548 MB |
+| 109 s | 4924 MB | 2826 MB |
+| 2 min | 5251 MB | 2904 MB |
+| 3 min | 5624 MB | 3524 MB |
+| 5 min | stopped at the 6000 MB limit | 5469 MB |
+
+**The app's 32-bit version needs about 5000 MB for a real 109 s dictation**, and the app allows 10
+minutes. Its first run passed 5000 MB there and was stopped; the rerun in the table peaked at 4924.
+At 3 minutes it took 53 s against 4.7 s, in a single run under heavy swapping. In the 5-minute clip
+both 16-bit versions lost 24 words in a row; the 32-bit one never finished it, so this can't be blamed
+on 16-bit. From 2 minutes up, the 16-bit figures are for `float32` features, which use the same memory.
+
+Between clips: after warming up, about 2914 MB in 32-bit against 1861 to 2040 MB in 16-bit; at the end
+of a run, 2983 to 3100 MB against 1757 to 1878 MB.
+
+### The first clip after a pause
+
+The model is loaded, used, left alone for 10 minutes, then given the same clip as before. In the order
+16, 32, 32, 16, with the Mac awake throughout:
+
+| | Before the pause | After 10 idle minutes |
+|---|---|---|
+| 32-bit | 0.26 and 0.25 s | **7.07 and 2.23 s** |
+| 16-bit | 0.16 and 0.17 s | **0.53 and 0.55 s** |
+
+This is the closest of these tests to daily use, and it fits the long waits in the app's log. macOS moving
+the unused model out of memory would explain it; that was not measured directly. One short clip and
+two runs each, on a Mac with 3 to 4 GB of swap already in use: trust the direction, not the exact
+ratio. An earlier 32-bit run is left out because the Mac slept during it.
+
+## Three models compared, 2026-12-30
+
+### The August benchmark, repeated
+
+Same 7 s clip, same script, three runs each. The earlier rows are in `../results.csv`.
+
+| Model | Median RTF then | Median RTF now | MLX peak now |
+|---|---|---|---|
+| Parakeet | 0.031 | 0.034 | 2617 MiB |
+| Nemotron | 0.105 | 0.113 | 925 MiB |
+| Qwen 1.7B | 0.150 | 0.149 | 2313 MiB |
+
+### Benchmark speed is not what you wait in the app
+
+18 Parakeet dictations in the app's log took 1.0 to 24.5 s, and six took over 14 s. The same clips
+give the same words today at an RTF of 0.030, against a median of 0.276 in the app. The median was
+0.442 after five or more idle minutes and 0.223 otherwise *(app log, reviewer)*.
+
+### Which model heard the user best
+
+Seven dictations from one day. There is no written reference, so this compares the models with each
+other. Nemotron misheard the most, including names and ordinary words that the other two agreed on.
+Adding a name to the vocabulary fixed it for Qwen in both clips where it had been wrong. No model
+turns the spoken word "hyphen" into "-", and neither does the app.
+
+### Silence, noise and cut-off speech
+
+87 made clips: 19 with no speech (digital silence, and noise from -60 to -30 dB), 45 with added noise,
+15 very quiet, and 8 cut off at both ends. The two best Parakeet versions gave the same words as the
+32-bit one on all of them.
+
+| | Parakeet | Nemotron | Qwen 1.7B |
+|---|---|---|---|
+| Invented text on 19 silent clips | 0 | 0 | **19** |
+| WER, noise 20 dB below the speech | 0.83% | 2.77% | 0.55% |
+| WER, noise 10 dB below | 2.22% | 2.49% | 0.83% |
+| WER, noise as loud as the speech | 7.20% | 16.90% | **3.60%** |
+| WER, very quiet speech | 1.11% | 2.22% | 0.55% |
+| Nothing written, on 8 cut-off clips | **4** | 0 | 0 |
+
+- **Qwen recites the vocabulary list when nobody speaks**, most likely because the list is its prompt.
+  It did so on 5 of the user's 90 clips too, and on another 2 s clip repeated one word up to its
+  8192-token limit, which took 232 s. **Fixed the same day (58e56bf):** the app discards both. All 6
+  clips and all 19 silent ones now give no text, the looping one in 2.2 s, and the other 84 did not
+  change.
+- **Parakeet can write nothing when speech starts abruptly.** The cut-off clips are the middle 40% of
+  a short LibriSpeech clip, so they begin and end mid-word. Parakeet was blank on four of them, 0.9 to
+  5.4 s long, where Nemotron heard 3 to 19 words and Qwen 4 to 19. Every precision did the same. It
+  matters here because people start talking as they press the key.
+- **Parakeet can skip a sentence:** about 5 s of a real 109 s dictation, in every precision.
+- **Undecided:** on three of the user's own clips Parakeet was blank and Qwen wrote 1 to 13 words that
+  are not the vocabulary list. Only the user can say whether anything was said.
 
 ## Corrections to the previous version of this document
 

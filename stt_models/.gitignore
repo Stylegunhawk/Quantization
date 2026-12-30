@@ -15,3 +15,7 @@ vocab.txt.tmp
 sync_bucket.txt
 sync_state.json
 sync.lock
+
+# Evaluation audio and transcripts. Only the tools and the totals in docs/RESULTS.md are public.
+evals/data/
+evals/results/
